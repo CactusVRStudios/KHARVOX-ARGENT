@@ -815,7 +815,7 @@ void runLauncher(bool launch) {
     env[L"ARGENT_DESKTOP_MIRROR"] = isChecked(desktopMirror) ? L"1" : L"0";
     env[L"ARGENT_VRS"] = isChecked(eyeVrs) ? L"1" : L"0";
     env[L"ARGENT_DLAA"] = isChecked(dlaa) ? L"1" : L"0";
-    if(log)log<<L"Eye-tracked VRS: "<<isChecked(eyeVrs)<<L"; DLAA: "<<isChecked(dlaa)<<L"\n";
+    if(log)log<<L"VRS (eye-tracked / fixed): "<<isChecked(eyeVrs)<<L"; DLAA: "<<isChecked(dlaa)<<L"\n";
     env[L"ARGENT_MIRROR_MAX_FPS"] = L"60";
     const int mirrorHeights[]{720,1080,1440,2160};
     const auto desktop=argent::desktopMirrorExtent(isChecked(desktopMirror),mirrorHeights[std::clamp(selected(mirrorResolution),0,3)]);
@@ -1020,7 +1020,7 @@ void createTabs(HWND hwnd) {
     renderingLogging=addCheck(tabPages[0],L"Extended Logging",24,138,330,32,IdRenderingLogging);
     desktopMirror=addCheck(tabPages[0],L"Desktop Mirror (Right Eye)",24,178,360,32,IdDesktopMirror);
     mirrorResolution=addCombo(tabPages[0],420,178,320,160,IdMirrorResolution,{L"720p (1280 x 720)",L"1080p (1920 x 1080)",L"2K / 1440p (2560 x 1440)",L"4K (3840 x 2160)"},1);
-    eyeVrs=addCheck(tabPages[0],L"Eye-tracked VRS",24,216,330,32,IdEyeVrs);
+    eyeVrs=addCheck(tabPages[0],L"VRS: Eye-Tracked / Fixed",24,216,360,32,IdEyeVrs);
     setChecked(eyeVrs,true);
     dlaa=addCheck(tabPages[0],L"DLAA (DLSS at native res)",395,216,360,32,IdDlaa);
 
@@ -1246,7 +1246,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (check) {
                 setChecked(control,!isChecked(control));
                 if(control==dominantHand)updateLeftHandLayout();
-                if(control==eyeVrs)setStatus(isChecked(eyeVrs)?L"Eye-tracked VRS on: full detail where you look, coarser shading in the periphery. HUD and menus stay full rate. Applies on next start.":L"Eye-tracked VRS off: everything shades at full rate. Applies on next start.");
+                if(control==eyeVrs)setStatus(isChecked(eyeVrs)?L"VRS on: follows your eyes on headsets with eye tracking; otherwise fixed foveated (sharp centre of view). HUD and menus stay full rate. Applies on next start.":L"VRS off: everything shades at full rate. Applies on next start.");
                 if(control==dlaa)setStatus(isChecked(dlaa)?L"DLAA on: turn DLSS on in the game's graphics menu; it then renders at full resolution and only anti-aliases. Applies on next start.":L"DLAA off: DLSS uses the game's DLSS quality setting. Applies on next start.");
                 if(control==desktopMirror&&isChecked(desktopMirror))setStatus(L"Desktop mirror shows one eye in the game window at up to 60 FPS. Applies on next game start.");
                 if(control==framegen2x){if(isChecked(framegen2x))setChecked(fsr,false);updateRenderingAvailability(usesSteamVrRuntime());setStatus(isChecked(framegen2x)?L"DLSS-G 2X: DLSS on or off. Experimental; applies on next start.":L"DLSS-G 2X disabled; applies on next start.");}

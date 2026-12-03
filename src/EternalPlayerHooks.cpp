@@ -32,6 +32,15 @@ extern "C" {void* argentMeathookGateResume{};void argentMeathookGateBridge();}
 namespace {
 struct MeathookQueryPose {void* weapon{};void* owner{};uint64_t tick{};float origin[3]{},forward[3]{};bool valid{};};
 thread_local MeathookQueryPose meathookQueryPose;
+// Weapon lock-target search (0x16b81e0, idWeaponTargetLockData_t) serves the
+// super shotgun Meat Hook and the rocket launcher Lock-On Burst: both pick
+// targets in a cone around the view, which in VR must be the weapon controller.
+enum class LockTarget {None,Meathook,RocketLockOn};
+inline LockTarget lockTargetProfile(const char* profile,bool doubleBarrel){
+ if(doubleBarrel&&!std::strcmp(profile,"super_shotgun"))return LockTarget::Meathook;
+ if(!doubleBarrel&&!std::strcmp(profile,"rocket_launcher"))return LockTarget::RocketLockOn;
+ return LockTarget::None;
+}
 }
 extern "C" {void* argentFocusResume{};void argentFocusBridge();}
 extern "C" {void* argentWallGateResume{};void* argentWallImpulseResume{};void argentWallGateBridge();void argentWallImpulseBridge();}
@@ -851,7 +860,6 @@ extern "C" bool argentMeathookTargetView(void* weapon,void* owner,float* origin,
  using namespace argent;using namespace argent::player;
  const auto player=presentation::player.load(),object=uintptr_t(weapon);
  if(!player||uintptr_t(owner)!=player||!origin||!angles||
-    ptr(object)!=uintptr_t(image)+build::rva(0x2e0dbc8)||
     !presentation::gameplayInput.load()||presentation::nativeAnimation.load()||
     presentation::syncAttack.load()||revenant::active())return false;
  // The native query also serves other actors/weapons. Require the generation-
@@ -861,7 +869,7 @@ extern "C" bool argentMeathookTargetView(void* weapon,void* owner,float* origin,
     generation!=cached||generation==0x1fffffe||ptr(handle+0x38)!=object)return false;
  const auto sample=input::snapshot();const auto now=GetTickCount64();
  if(!sample.weaponValid||!input::fresh(sample,now)||
-    std::strcmp(sample.weaponProfile.data(),"super_shotgun"))return false;
+    lockTargetProfile(sample.weaponProfile.data(),ptr(object)==uintptr_t(image)+build::rva(0x2e0dbc8))==LockTarget::None)return false;
  float position[3]{},replacement[3]{};camera::Basis basis{};
  if(!camera::controllerPlacement(sample.weapon,position,basis.data())||
     !meathookViewAngles(basis,replacement))return false;
@@ -869,6 +877,8 @@ extern "C" bool argentMeathookTargetView(void* weapon,void* owner,float* origin,
  meathookQueryPose.weapon=weapon;meathookQueryPose.owner=owner;meathookQueryPose.tick=now;
  std::memcpy(meathookQueryPose.origin,position,sizeof(position));std::memcpy(meathookQueryPose.forward,basis.data(),sizeof(position));
  meathookQueryPose.valid=true;
+ if(lockTargetProfile(sample.weaponProfile.data(),false)==LockTarget::RocketLockOn){static std::atomic<bool> reported{};
+  if(!reported.exchange(true))log("ETERNAL_LOCKON targetView=weapon-controller weapon=rocket_launcher rangeAndLOS=native");}
  if(extendedLogging()){static std::atomic<uint64_t> last{};auto previous=last.load();unsigned char targeting{};read(object+0x23d0,&targeting,1);
   if(now-previous>=500&&last.compare_exchange_strong(previous,now))
    log("ETERNAL_MEATHOOK viewApplied=1 pitch="+std::to_string(replacement[0])+" yaw="+std::to_string(replacement[1])+" targetingActive="+std::to_string(targeting));}

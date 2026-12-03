@@ -4,12 +4,12 @@
 #include "UseMeleeButton.h"
 namespace argent::input {
 inline bool gameplayMappingContext(bool world,bool gameplay,bool scriptedMovement){return world&&(gameplay||scriptedMovement);}
-struct HandsInput {std::array<XrVector2f,2> stick{};std::array<float,2> trigger{};std::array<bool,2> grip{},lower{},upper{},click{},menu{},flameBelch{};};
+struct HandsInput {std::array<XrVector2f,2> stick{};std::array<float,2> trigger{};std::array<bool,2> grip{},lower{},upper{},click{},menu{};};
 // Match KHARVOX: the narrow mode swaps stick clicks but preserves face
 // buttons and axes. Pose/velocity/haptics arrays always retain physical sides.
 inline void routeLeftHandButtons(HandsInput& h,bool left,bool full){
  if(!left)return;
- std::swap(h.click[0],h.click[1]);std::swap(h.flameBelch[0],h.flameBelch[1]);
+ std::swap(h.click[0],h.click[1]);
  if(full){std::swap(h.lower[0],h.lower[1]);std::swap(h.upper[0],h.upper[1]);std::swap(h.stick[0],h.stick[1]);}
  // The physical menu button remains Pause in both modes.
 }
@@ -23,7 +23,7 @@ struct GameplayMapping {
  ULONGLONG equipmentPulseStart{};std::array<bool,2> held{},blocked{};
  void filterCalibration(HandsInput& h){
   useMelee={};equipmentPulseActive=false;
-  h.trigger={};h.grip={};h.click={};h.flameBelch={};h.lower[0]=false;
+  h.trigger={};h.grip={};h.click={};h.lower[0]=false;
   // Keep both sticks: right-down opens the wheel, left selects, releasing
   // confirms. Right-up selects Crucible. These are needed to calibrate weapons.
  }
@@ -100,19 +100,20 @@ struct GameplayMapping {
    button(routed[1],XINPUT_GAMEPAD_A); // B: jump / hold jetpack.
    button(routed[0],XINPUT_GAMEPAD_B); // A: afterburner / dash.
   }else if(wheelHeld){
-   p.wButtons=XINPUT_GAMEPAD_RIGHT_SHOULDER;p.sThumbRX=p.sThumbRY=0;
-   // Selection is gesture-only (hand motion vs. HMD, see EternalMotionWheel);
-   // leave sThumbRX/RY at 0 so the stick-bypass path never engages, and leave
-   // the left stick alone so movement keeps working while the wheel is open.
+   p.wButtons=XINPUT_GAMEPAD_RIGHT_SHOULDER;
+   // The readable SWF maps pixel X to viewer-right. Match its native
+   // selection direction; a mirrored canvas must not be fixed via input.
+   p.sThumbRX=axis(h.stick[0].x);p.sThumbRY=axis(h.stick[0].y);
+   p.sThumbLX=p.sThumbLY=0;
   }else{
-   button(routed[0],XINPUT_GAMEPAD_A); // Right A: Jump (same physical button confirms menus).
-   button(routed[1],XINPUT_GAMEPAD_B); // Right B: Dash.
+   button(routed[1],XINPUT_GAMEPAD_A); // Physical B -> Jump
+   button(routed[0],XINPUT_GAMEPAD_B); // Right A is always Dash (also with old config files).
    p.bRightTrigger=trigger(h.trigger[1]);p.bLeftTrigger=h.grip[1]?255:0;
    button(h.trigger[0]>.55f,XINPUT_GAMEPAD_LEFT_SHOULDER); // JOY5: _quick2 fires the selected equipment.
    button(equipmentPulseActive&&now-equipmentPulseStart<80,XINPUT_GAMEPAD_DPAD_LEFT); // Native Switch Equipment.
-   p.sThumbRX=0; // User preference: right stick no longer turns the player.
    if(h.stick[1].y>.75f&&std::abs(h.stick[1].x)<.55f){
     button(true,XINPUT_GAMEPAD_DPAD_RIGHT); // JOY_DPAD_RIGHT: _weap1 / Crucible.
+    p.sThumbRX=0; // Vertical shortcut must not also turn the player.
    }
    button(h.upper[0],XINPUT_GAMEPAD_DPAD_UP);
    // Eternal binds JOY8/R3 to _quick1 (melee), JOY7/L3 to _quickUse.
@@ -120,18 +121,11 @@ struct GameplayMapping {
    button(useAction==UseMeleeButton::Action::Use,XINPUT_GAMEPAD_LEFT_THUMB);
    button(useAction==UseMeleeButton::Action::Melee,XINPUT_GAMEPAD_RIGHT_THUMB);
    // Ordinary locomotion must not pitch independently of the HMD.
-   // Flame Belch fires from Left X (native pm_flameBelchActivatedByJoyY,
-   // default 1) or from its own dedicated action (h.flameBelch), which
-   // defaults to the same physical control as the right trackpad click
-   // but is a separate OpenXR action the runtime's own binding UI can
-   // rebind independently, so it does not have to share a binding (and
-   // therefore every press) with Use/Melee.
-   button((h.lower[0]&&!flameBlocked)||h.flameBelch[1],XINPUT_GAMEPAD_Y);
+   button(h.lower[0]&&!flameBlocked,XINPUT_GAMEPAD_Y); // Left X: native pm_flameBelchActivatedByJoyY (default 1).
   }
-  // Only manual world locomotion: menu coordinates stay raw, and the
+  // Only manual world locomotion: menu/wheel coordinates stay raw, and the
   // independently synthesized roomscale stick bypasses this mapping entirely.
-  // Movement stays live even while the wheel is open (gesture-only selection).
-  if(world){
+  if(world&&!wheelHeld){
    const auto movement=kharvox::fullTravelMovementStick({h.stick[0].x,h.stick[0].y});
    p.sThumbLX=axis(movement.x);p.sThumbLY=axis(movement.y);
   }

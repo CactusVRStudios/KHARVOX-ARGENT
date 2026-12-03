@@ -15,6 +15,7 @@
 static void check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 static void ok(VkResult result){if(result!=VK_SUCCESS)throw std::runtime_error("Vulkan result "+std::to_string(result));}
 namespace argent {void log(const std::string& message){std::cout<<message<<std::endl;}}
+namespace argent {void logFlush(){std::cout.flush();}}
 int main(int argc,char** argv){try{
 #ifdef KHARVOX_SFS_RING_RUNTIME
  SetEnvironmentVariableA("ARGENT_SFS_NATIVE_PROBE","1");

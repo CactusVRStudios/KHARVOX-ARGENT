@@ -73,30 +73,61 @@ std::filesystem::path runtimePath(){
 // synchronously before a deliberate crash so the last lines still land.
 namespace {
 struct LogQueue {
-    std::mutex mutex;std::condition_variable wake;std::vector<std::string> lines;bool started{};
-    std::mutex fileMutex;std::ofstream out;
+    std::mutex lifecycle,mutex,fileMutex;
+    std::condition_variable wake;
+    std::vector<std::string> lines;
+    std::ofstream out;
+    std::thread worker;
+    unsigned users{};
+    bool active{},stopping{};
     const std::filesystem::path& file(){static const auto path=[] {wchar_t dest[32768]{};const auto n=GetEnvironmentVariableW(L"ARGENT_LOG",dest,32768);
         return n&&n<32768?std::filesystem::path(dest):runtimePath()/L"logs/ArgentQuad.log";}();return path;}
-    void write(std::vector<std::string>& batch){
-        if(batch.empty())return;std::lock_guard<std::mutex> guard(fileMutex);
-        if(!out.is_open()||!out){out.close();out.clear();std::error_code ignored;std::filesystem::create_directories(file().parent_path(),ignored);out.open(file(),std::ios::app);}
-        for(const auto& line:batch)out<<line<<'\n';out.flush();batch.clear();
-    }
-    void drain(){std::vector<std::string> batch;{std::lock_guard<std::mutex> guard(mutex);batch.swap(lines);}write(batch);}
-    void run(){
+    void drain(){
+        std::lock_guard<std::mutex> writer(fileMutex);
         std::vector<std::string> batch;
-        for(;;){{std::unique_lock<std::mutex> guard(mutex);wake.wait_for(guard,std::chrono::milliseconds(200),[&]{return lines.size()>=256;});batch.swap(lines);}write(batch);}
+        {std::lock_guard<std::mutex> guard(mutex);batch.swap(lines);}
+        if(batch.empty())return;
+        if(!out.is_open()||!out){out.close();out.clear();std::error_code ignored;std::filesystem::create_directories(file().parent_path(),ignored);out.open(file(),std::ios::app);}
+        for(const auto& line:batch)out<<line<<'\n';
+        out.flush();
+    }
+    void run(){
+        for(;;){
+            std::unique_lock<std::mutex> guard(mutex);
+            wake.wait_for(guard,std::chrono::milliseconds(200),[&]{return stopping||lines.size()>=256;});
+            const bool stop=stopping;
+            guard.unlock();
+            drain();
+            if(stop)return;
+        }
     }
 };
 LogQueue& logQueue(){static auto* queue=new LogQueue();return *queue;}
 }
 void logFlush(){try{logQueue().drain();}catch(...){}}
+void startLogWorker(){
+    auto& q=logQueue();std::lock_guard<std::mutex> owner(q.lifecycle);
+    if(q.users++!=0)return;
+    std::lock_guard<std::mutex> guard(q.mutex);
+    q.stopping=false;
+    try{q.worker=std::thread([&q]{q.run();});q.active=true;}catch(const std::system_error&){q.active=false;}
+}
+void stopLogWorker(){
+    auto& q=logQueue();std::lock_guard<std::mutex> owner(q.lifecycle);
+    if(!q.users||--q.users)return;
+    {std::lock_guard<std::mutex> guard(q.mutex);q.active=false;q.stopping=true;}
+    q.wake.notify_one();
+    if(q.worker.joinable())q.worker.join();
+    q.drain();
+}
 void log(const std::string& message){
-    auto& q=logQueue();
-    std::string line=std::to_string(GetTickCount64())+" pid="+std::to_string(GetCurrentProcessId())+" "+message;
-    bool start{};
-    {std::lock_guard<std::mutex> guard(q.mutex);q.lines.push_back(std::move(line));if(!q.started){q.started=true;start=true;}if(q.lines.size()>=256)q.wake.notify_one();}
-    if(start){try{std::thread([&q]{q.run();}).detach();static const bool atExit=(std::atexit([]{logFlush();}),true);(void)atExit;}catch(...){q.drain();}}
+    auto& q=logQueue();auto line=std::to_string(GetTickCount64())+" pid="+std::to_string(GetCurrentProcessId())+" "+message;
+    {
+        std::lock_guard<std::mutex> guard(q.mutex);
+        q.lines.push_back(std::move(line));
+        if(q.active){if(q.lines.size()>=256)q.wake.notify_one();return;}
+    }
+    q.drain();
 }
 namespace {
 std::recursive_mutex mutex;

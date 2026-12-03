@@ -149,6 +149,9 @@ int main(int argc,char** argv){try{
     auto samples=[](const std::vector<uint32_t>& w){unsigned n=0;for(size_t p=5;p<w.size();p+=w[p]>>16){auto op=spv::Op(w[p]&0xffffu);if(op>=spv::OpImageSampleImplicitLod&&op<=spv::OpImageDrefGather)++n;}return n;};
     if(samples(words)!=samples(patched))throw std::runtime_error("World material texture operation removed");
    }
+   if(hash==0x4970a593554208baull&&particleSingleTapShadow()&&
+      source.find("if (true)\n                        {\n                            _3261 = textureGrad(sampler2DArrayShadow(")==std::string::npos)
+    throw std::runtime_error("Particle lighting did not select the single shadow tap");
    if(compute){for(unsigned axis=0;axis<3;++axis)if(original.get_execution_mode_argument(spv::ExecutionModeLocalSize,axis)!=result.get_execution_mode_argument(spv::ExecutionModeLocalSize,axis))throw std::runtime_error("Local workgroup size changed");}
    if(shared&&source.find("khSfsGlobalInvocationID")!=std::string::npos)throw std::runtime_error("Shared buffer allocator executes twice");
    if(hash==0x6d29aabc70f827ecull || hash==0xdbe8cca95d29594full){

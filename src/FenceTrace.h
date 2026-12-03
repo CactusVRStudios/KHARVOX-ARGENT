@@ -18,6 +18,7 @@
 #include <thread>
 #include <functional>
 #include <deque>
+#include <memory>
 #include <cstdlib>
 #include <cstdio>
 
@@ -84,18 +85,18 @@ inline uint64_t record(uint32_t family,uint32_t index,uint32_t n,const VkSubmitI
 // layer submits an empty, fence-only batch on the same queue; that fence fires
 // when everything queued before it has finished. A watcher thread records the
 // time, so a long wait can show when each recent batch actually completed.
-struct DoneFns{VkDevice device{};PFN_vkCreateFence create{};PFN_vkWaitForFences wait{};PFN_vkGetFenceStatus status{};PFN_vkResetFences reset{};};
+struct DoneFns{VkDevice device{};PFN_vkCreateFence create{};PFN_vkWaitForFences wait{};PFN_vkGetFenceStatus status{};PFN_vkResetFences reset{};PFN_vkDestroyFence destroy{};};
 inline std::mutex doneMutex;inline std::condition_variable doneCv;inline DoneFns doneFns{};
 inline std::vector<std::pair<VkFence,uint64_t>> donePending;inline std::vector<VkFence> doneFree;
 inline std::unordered_map<uint64_t,int64_t> doneAt;
 using ProbeReader=std::function<std::string(bool,double)>;
 inline std::unordered_map<uint64_t,ProbeReader> doneReaders;
-inline bool doneThreadStarted{};inline bool doneStopping{},doneBusy{};
+inline std::thread* doneThread{};inline bool doneStopping{};
 inline void doneWatcher(){
  for(;;){
   std::vector<std::pair<VkFence,uint64_t>> pending;DoneFns f;
-  {std::unique_lock<std::mutex> lock(doneMutex);doneBusy=false;doneCv.notify_all();
-   doneCv.wait(lock,[]{return !donePending.empty()&&!doneStopping;});pending=donePending;f=doneFns;doneBusy=true;}
+  {std::unique_lock<std::mutex> lock(doneMutex);
+   doneCv.wait(lock,[]{return !donePending.empty()||doneStopping;});if(doneStopping)return;pending=donePending;f=doneFns;}
   std::vector<VkFence> list;for(auto& p:pending)list.push_back(p.first);
   f.wait(f.device,uint32_t((std::min)(list.size(),size_t(64))),list.data(),VK_FALSE,2000000ULL);
   const auto now=nowNs();std::vector<VkFence> finished;
@@ -139,15 +140,22 @@ inline VkFence doneFence(const DoneFns& fns){
  if(doneStopping)return VK_NULL_HANDLE;
  if(!doneFns.device)doneFns=fns;else if(doneFns.device!=fns.device)return VK_NULL_HANDLE;
  if(donePending.size()>=256)return VK_NULL_HANDLE;
- if(!doneThreadStarted){doneThreadStarted=true;std::thread(doneWatcher).detach();}
+ if(!doneThread){try{doneThread=new std::thread(doneWatcher);}catch(const std::system_error&){return VK_NULL_HANDLE;}}
  if(!doneFree.empty()){auto f=doneFree.back();doneFree.pop_back();return f;}
  VkFenceCreateInfo ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};VkFence f{};
  return fns.create(fns.device,&ci,nullptr,&f)==VK_SUCCESS?f:VK_NULL_HANDLE;
 }
-// Before the device is destroyed: stop using its fences (they are leaked with it).
-inline void doneStop(){
- std::unique_lock<std::mutex> lock(doneMutex);doneStopping=true;donePending.clear();doneFree.clear();doneReaders.clear();
- doneCv.wait_for(lock,std::chrono::milliseconds(100),[]{return !doneBusy;});
+// Called after the device is idle. Stop the fence reader before releasing its handles.
+inline void doneStop(VkDevice device){
+ std::unique_lock<std::mutex> lock(doneMutex);
+ if(doneFns.device!=device)return;
+ doneStopping=true;doneCv.notify_one();
+ std::unique_ptr<std::thread> worker(doneThread);doneThread=nullptr;lock.unlock();
+ if(worker)worker->join();
+ lock.lock();
+ for(auto fence:doneFree)doneFns.destroy(device,fence,nullptr);
+ for(const auto& pending:donePending)doneFns.destroy(device,pending.first,nullptr);
+ doneFree.clear();donePending.clear();doneReaders.clear();doneFns={};doneStopping=false;
 }
 inline void doneAttach(uint64_t serial,ProbeReader reader){std::lock_guard<std::mutex> lock(doneMutex);if(!doneStopping)doneReaders[serial]=std::move(reader);}
 inline void doneDetach(uint64_t serial){ProbeReader reader;{std::lock_guard<std::mutex> lock(doneMutex);const auto it=doneReaders.find(serial);if(it==doneReaders.end())return;reader=std::move(it->second);doneReaders.erase(it);}reader(false,1e9);}

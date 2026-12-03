@@ -5,13 +5,10 @@
 #include <cstdint>
 #include <cstddef>
 namespace argent::camera {
-bool deepenParticleRing() noexcept;
 bool install() noexcept;
 bool storeExecutable() noexcept;
 void updateHeadsetFov(const XrPosef&,const XrView*,uint32_t) noexcept;
 bool installRenderExtent(uint32_t width,uint32_t height) noexcept;
-bool disableDeviceRayTracing() noexcept;
-void logDeviceRayTracing() noexcept;
 void stop() noexcept;
 void update(XrQuaternionf head,bool world,bool recenter) noexcept;
 void updatePose(XrPosef head,bool world,bool recenter,bool positionTracked) noexcept;

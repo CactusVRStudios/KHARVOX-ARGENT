@@ -43,12 +43,13 @@ public:
  static constexpr uint32_t kSlots=6,kExtents=4,kDim=256;
  using Log=void(*)(const std::string&);
 
- static GazeVrs& instance(){static GazeVrs v;return v;}
+ static GazeVrs& instance(){static auto* v=new GazeVrs;return *v;}
  bool ready()const{return ready_.load(std::memory_order_acquire);}
 
  // Synchronous setup at device creation (no other user of the queue yet).
  bool init(VkDevice d,PFN_vkGetDeviceProcAddr gdpa,PFN_vkSetDeviceLoaderData setData,const VkPhysicalDeviceMemoryProperties& memory,
            VkExtent2D texel,uint32_t family,std::recursive_mutex* queueMutex,Log log){
+  if(device_)return false;
   log_=log;device_=d;gdpa_=gdpa;texel_=texel;family_=family;queueMutex_=queueMutex;
   if(!texel.width||!texel.height){note("VRS_DISABLED texel size 0");return false;}
   inner_=degrees("ARGENT_VRS_INNER",14.f);middle_=std::max(inner_+1.f,degrees("ARGENT_VRS_MIDDLE",26.f));
@@ -89,12 +90,18 @@ public:
    return true;
   }catch(const std::exception& e){note(std::string("VRS_DISABLED ")+e.what());ready_.store(false);return false;}
  }
- void shutdown(){
+ void stopWorker(VkDevice d){
+  if(device_!=d)return;
+  ready_.store(false);
   {std::lock_guard<std::mutex> l(workMutex_);stop_=true;}wake_.notify_all();if(worker_.joinable())worker_.join();
-  if(!device_)return;ready_.store(false);
+ }
+ void releaseIdle(VkDevice d){
+  if(device_!=d)return;
   for(auto& s:slots_){if(s.fence)vk.destroyFence(device_,s.fence,nullptr);for(auto v:s.views)if(v)vk.destroyImageView(device_,v,nullptr);if(s.image)vk.destroyImage(device_,s.image,nullptr);
    if(s.staging)vk.destroyBuffer(device_,s.staging,nullptr);if(s.imageMemory)vk.freeMemory(device_,s.imageMemory,nullptr);if(s.stagingMemory)vk.freeMemory(device_,s.stagingMemory,nullptr);s={};}
   if(pool_)vk.destroyCommandPool(device_,pool_,nullptr);pool_=VK_NULL_HANDLE;device_=VK_NULL_HANDLE;
+  current_=-1;pending_=-1;next_=0;lastExtentCount_=~0u;extentCount_=0;dlssOutput_={};dlssInput_={};
+  dirty_=stop_=contentChanged_=deferred_=lastBuilt_=lastDlssLive_=false;lastTracked_=-1;menu_=false;lastContentMs_=-1000000;
  }
  // The OpenXR thread published a new gaze: let the worker rebuild if needed.
  void gazeChanged(){if(!ready())return;{std::lock_guard<std::mutex> l(workMutex_);dirty_=true;}wake_.notify_one();}
@@ -222,7 +229,7 @@ private:
   const bool dlssLive=nowMs()-lastContentMs_.load(std::memory_order_relaxed)<300;
   if(dlssLive!=lastDlssLive_){lastDlssLive_=dlssLive;forced=true;note(std::string("VRS_CONTENT dlss=")+(dlssLive?"1":"0"));}
   if(!dlssLive)contents=extents;
-  if(g.tracked!=lastTracked_){lastTracked_=g.tracked;note(std::string("VRS_GAZE tracked=")+(g.tracked?"1":"0"));}
+  if(int(g.tracked)!=lastTracked_){lastTracked_=g.tracked;note(std::string("VRS_GAZE tracked=")+(g.tracked?"1":"0"));}
   // Rebuild only when the gaze moved more than step_ degrees in either eye
   // since the last built pattern (eye-tracker jitter crossed a 16 px tile on
   // nearly every sample: ~240 rebuilds+uploads a second), and at most once per

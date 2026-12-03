@@ -15,6 +15,8 @@
 namespace argent {
 void log(const std::string& message);
 void logFlush();
+void startLogWorker();
+void stopLogWorker();
 std::filesystem::path runtimePath();
 bool initializeXR();
 bool xrCreateGameInstance(PFN_vkGetInstanceProcAddr next,const VkInstanceCreateInfo*,const VkAllocationCallbacks*,VkInstance*,VkResult&);

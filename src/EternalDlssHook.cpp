@@ -43,7 +43,7 @@ bool dlaaRequested(){char v[8]{};return GetEnvironmentVariableA("ARGENT_DLAA",v,
 // DLAA: render at the output size, so DLSS only anti-aliases.
 uint64_t __fastcall optimal(const uint32_t* size,uint32_t* out){
     const auto r=optimalOriginal(size,out);
-    if(size&&out&&size[0]&&size[1]){
+    if(size&&out&&size[0]&&size[1]&&out[6]==size[0]&&out[7]==size[1]){
         for(int k=0;k<6;k+=2){out[k]=size[0];out[k+1]=size[1];}
         static std::atomic<bool> logged{};if(!logged.exchange(true))log("DLSS_DLAA render="+std::to_string(size[0])+"x"+std::to_string(size[1])+" (input = output)");
     }
@@ -121,8 +121,9 @@ bool install() noexcept {try{
     if(MH_ApplyQueued()!=MH_OK){for(auto target:targets){MH_DisableHook(target);MH_RemoveHook(target);}fallback("hook activation failed");return false;}
     if(dlaaRequested()){
         const uint8_t optimalBytes[]={0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x20};
-        auto target=reinterpret_cast<void*>(base+build::rva(0x1cc5d40));
-        if(std::memcmp(target,optimalBytes,sizeof(optimalBytes)))log("DLSS_DLAA refused: size query signature mismatch");
+        const auto rva=build::rva(0x1cc5d40);
+        auto target=rva?reinterpret_cast<void*>(base+rva):nullptr;
+        if(!target||std::memcmp(target,optimalBytes,sizeof(optimalBytes)))log("DLSS_DLAA refused: size query signature mismatch");
         else if(MH_CreateHook(target,reinterpret_cast<void*>(&optimal),reinterpret_cast<void**>(&optimalOriginal))!=MH_OK||MH_EnableHook(target)!=MH_OK)log("DLSS_DLAA refused: hook failed");
         else log("DLSS_DLAA armed: DLSS renders at output resolution");
     }

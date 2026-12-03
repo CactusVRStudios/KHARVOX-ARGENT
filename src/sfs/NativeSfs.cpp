@@ -140,6 +140,7 @@ struct State : std::enable_shared_from_this<State> {
     // recorders share resource metadata; only creation/retirement needs exclusivity.
     std::shared_mutex mutex;
     Images images;
+    DlssSharpen sharpen;
     std::unordered_map<VkImage,VkImageCreateInfo> fgImageInfos;
     std::unique_ptr<WaterGpuCapture> waterCapture;
     argent::DeviceFaultReport deviceFault;
@@ -1017,11 +1018,11 @@ bool initialize(VkDevice d,VkPhysicalDevice physical,PFN_vkGetDeviceProcAddr gdp
         EyeUniforms initial{{identity(),identity()},{}};for(uint32_t slot=0;slot<kFrameParamSlots;++slot)std::memcpy(static_cast<char*>(mapped)+slot*stride,&initial,sizeof(initial));
         s->paramsMapped=mapped;s->paramsSlotStride=stride;s->paramsSlot=0;
         if(argent::gpuProbe())probeSetup(s.get(),memory);
-        if(vrEnabled())DlssSharpen::instance().init(d,gdpa,memory,[](const std::string& m){note(m);});
+        if(vrEnabled())s->sharpen.init(d,gdpa,memory,[](const std::string& m){note(m);});
         {std::lock_guard<std::mutex> lock(devicesMutex);devices[dispatchKey(d)]=s;deviceGeneration.fetch_add(1,std::memory_order_release);}note(vrEnabled()?"native SFS experimental OpenXR producer initialized":"native multiview probe initialized; fixed identity projection; NOT VR");return true;
     }catch(const std::exception& e){note(e.what());if(s->paramsMapped)FN(vkUnmapMemory)(d,s->paramsMemory);if(s->params)FN(vkDestroyBuffer)(d,s->params,nullptr);if(s->paramsMemory)FN(vkFreeMemory)(d,s->paramsMemory,nullptr);return false;}
 }
-void shutdown(VkDevice d){if(!nativeProbeEnabled())return;std::shared_ptr<State> s;try{s=state(d)->shared_from_this();}catch(const std::exception&){return;}std::unique_lock<std::shared_mutex> lock(s->mutex);if(FN(vkDeviceWaitIdle)(d)!=VK_SUCCESS)commandFailure("SFS shutdown retirement failed");GazeVrs::instance().shutdown();if(s->waterCapture){s->waterCapture->poll(false);s->waterCapture->shutdown();}for(auto& c:s->commands)c.second.gpu.shutdownAfterCompletion();{std::lock_guard<std::mutex> pl(s->probeMutex);s->probeShutdown=true;for(auto p:s->probePools)FN(vkDestroyQueryPool)(d,p,nullptr);s->probePools.clear();if(s->probeMapped)FN(vkUnmapMemory)(d,s->probeMemory);s->probeMapped=nullptr;if(s->probeBuffer)FN(vkDestroyBuffer)(d,s->probeBuffer,nullptr);if(s->probeMemory)FN(vkFreeMemory)(d,s->probeMemory,nullptr);s->probeBuffer=VK_NULL_HANDLE;s->probeMemory=VK_NULL_HANDLE;}handDepth::handSceneDeviceDestroyed();s->commandRetirement.fetch_add(1,std::memory_order_release);s->commands.clear();s->queryResolver.reset();if(s->sources)s->sources->clearAfterDeviceIdle();for(auto& entry:s->eyeViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->eyeViews.clear();for(auto& entry:s->fgSampleViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->fgSampleViews.clear();for(auto& module:s->compiled)FN(vkDestroyShaderModule)(d,module.second,nullptr);if(s->paramsMapped)FN(vkUnmapMemory)(d,s->paramsMemory);FN(vkDestroyBuffer)(d,s->params,nullptr);FN(vkFreeMemory)(d,s->paramsMemory,nullptr);std::lock_guard<std::mutex> devicesLock(devicesMutex);for(auto it=devices.begin();it!=devices.end();)if(it->second==s)it=devices.erase(it);else ++it;deviceGeneration.fetch_add(1,std::memory_order_release);}
+void shutdown(VkDevice d){if(!nativeProbeEnabled())return;std::shared_ptr<State> s;try{s=state(d)->shared_from_this();}catch(const std::exception&){return;}GazeVrs::instance().stopWorker(d);std::unique_lock<std::shared_mutex> lock(s->mutex);if(FN(vkDeviceWaitIdle)(d)!=VK_SUCCESS)commandFailure("SFS shutdown retirement failed");GazeVrs::instance().releaseIdle(d);s->sharpen.shutdown();if(s->waterCapture){s->waterCapture->poll(false);s->waterCapture->shutdown();}for(auto& c:s->commands)c.second.gpu.shutdownAfterCompletion();{std::lock_guard<std::mutex> pl(s->probeMutex);s->probeShutdown=true;for(auto p:s->probePools)FN(vkDestroyQueryPool)(d,p,nullptr);s->probePools.clear();if(s->probeMapped)FN(vkUnmapMemory)(d,s->probeMemory);s->probeMapped=nullptr;if(s->probeBuffer)FN(vkDestroyBuffer)(d,s->probeBuffer,nullptr);if(s->probeMemory)FN(vkFreeMemory)(d,s->probeMemory,nullptr);s->probeBuffer=VK_NULL_HANDLE;s->probeMemory=VK_NULL_HANDLE;}handDepth::handSceneDeviceDestroyed();s->commandRetirement.fetch_add(1,std::memory_order_release);s->commands.clear();s->queryResolver.reset();if(s->sources)s->sources->clearAfterDeviceIdle();for(auto& entry:s->eyeViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->eyeViews.clear();for(auto& entry:s->fgSampleViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->fgSampleViews.clear();for(auto& module:s->compiled)FN(vkDestroyShaderModule)(d,module.second,nullptr);if(s->paramsMapped)FN(vkUnmapMemory)(d,s->paramsMemory);FN(vkDestroyBuffer)(d,s->params,nullptr);FN(vkFreeMemory)(d,s->paramsMemory,nullptr);std::lock_guard<std::mutex> devicesLock(devicesMutex);for(auto it=devices.begin();it!=devices.end();)if(it->second==s)it=devices.erase(it);else ++it;deviceGeneration.fetch_add(1,std::memory_order_release);}
 bool vrEnabled(){static const bool enabled=[] {char value[8]{};return GetEnvironmentVariableA("ARGENT_SFS_NATIVE_VR",value,8)==1&&value[0]=='1';}();return nativeProbeEnabled()&&enabled;}
 FramePose submissionPose(VkDevice d){auto s=state(d);std::shared_lock<std::shared_mutex> lock(s->mutex);return s->frameValid?s->renderPose:FramePose{};}
 bool dlssEyeResources(VkCommandBuffer command,const std::array<const dlss::Resource*,30>& input,std::array<dlss::EyeParameters,2>& output,FramePose& pose){
@@ -1304,9 +1305,18 @@ void reportGpuCheckpoints(VkDevice d,VkQueue queue) noexcept {
  }catch(const std::exception& error){note(std::string("GPU_CHECKPOINT_FAILED ")+error.what());}
 }
 void dlssSharpen(VkCommandBuffer cb,const std::array<dlss::EyeParameters,2>& eyes){
- auto& cas=DlssSharpen::instance();if(cas.strength()<=0)return;
+ auto s=state(cb);auto& cas=s->sharpen;if(!cas.ready())return;
+ {
+  std::shared_lock<std::shared_mutex> lock(s->mutex);
+  const auto image=s->fgImageInfos.find(eyes[0].resources[1].image);
+  constexpr auto required=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  if(image==s->fgImageInfos.end()||(image->second.usage&required)!=required)return;
+ }
  for(int e=0;e<2;++e)cas.record(cb,eyes[e].resources[1],e);
  restoreComputeBindings(cb);
+ localCommand(s,cb).pushes.replay([&](VkPipelineLayout layout,VkShaderStageFlags stages,uint32_t offset,uint32_t size,const void* values){
+  if(stages&VK_SHADER_STAGE_COMPUTE_BIT)FN(vkCmdPushConstants)(cb,layout,stages,offset,size,values);
+ });
 }
 void restoreComputeBindings(VkCommandBuffer cb){
  auto s=state(cb);auto& command=localCommand(s,cb);

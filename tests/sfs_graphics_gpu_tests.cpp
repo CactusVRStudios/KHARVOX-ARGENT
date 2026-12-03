@@ -78,6 +78,7 @@ static void check(bool value,const char* message){if(!value)throw std::runtime_e
 static void ok(VkResult result){if(result!=VK_SUCCESS)throw std::runtime_error("Vulkan result "+std::to_string(result));}
 #ifndef ARGENT_TEST_OPENXR
 static unsigned performanceGpuCommands{},performanceGpuRegions{},performanceGpuFailures{};
+namespace argent {void logFlush(){std::cout.flush();}}
 namespace argent {void log(const std::string& message){performanceGpuCommands+=message.find("PERF_GPU_COMMAND")!=std::string::npos;performanceGpuRegions+=message.find("PERF_GPU_PASS")!=std::string::npos;performanceGpuFailures+=message.find("PERF_GPU_UNAVAILABLE")!=std::string::npos;std::cout<<message<<std::endl;}}
 #endif
 int main(int argc,char** argv){try{

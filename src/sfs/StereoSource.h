@@ -7,7 +7,6 @@
 #include "EternalWaterBounds.h"
 namespace argent::sfs {
 inline bool particleSingleTapShadow(){static const bool on=[]{const char* v=std::getenv("ARGENT_PARTICLE_PCF");return !(v&&v[0]=='0'&&!v[1]);}();return on;}
-inline bool particleCornerThreads(){static const bool on=[]{const char* v=std::getenv("ARGENT_PARTICLE_CORNERS");return !(v&&v[0]=='0'&&!v[1]);}();return on;}
 struct ShaderOptions { bool project{}; bool broadcastStorageImages{}; uint32_t set{},binding{}; bool monoView{},computeStereo{true}; int indirectEye{-1}; bool screenSpaceUi{}; uint64_t volumeShader{},lightGridShader{},vk3dShader{}; bool nativeSampleLayer{}; uint64_t uiShader{}; bool nativeStorageWriteLayer{}; };
 inline std::string stereoSource(const std::vector<uint32_t>& words,const ShaderOptions& options={}) {
     spirv_cross::Compiler inspect(words);auto model=inspect.get_execution_model();bool compute=model==spv::ExecutionModelGLCompute;
@@ -49,34 +48,7 @@ inline std::string stereoSource(const std::vector<uint32_t>& words,const ShaderO
     if(compute&&options.computeStereo)declarations="uint khSfsEye; uvec3 khSfsGlobalInvocationID; uvec3 khSfsWorkGroupID; uvec3 khSfsNumWorkGroups;\n";
     if(project||volume.uv||grid.pixels||vk3dUniform)declarations+="layout(set="+std::to_string(set)+", binding="+std::to_string(binding)+", std140) uniform ArgentEyeProjection { mat4 clipFromCenter[2]; vec4 eyeTranslation[2]; mat4 screenClip[2]; vec4 diagnostics; } argentProjection;\n";
     if(vk3d)applyEternalVk3d(source,*vk3d);
-    // GPU particle lighting (4970a593554208ba, the async-compute batch the game
-    // thread waits on). Each thread lit one particle and looped over its four
-    // quad corners serially: a 13-step voxel walk, then per corner the light
-    // list walk, a second list walk with bindless samples, a shadow cascade
-    // search and a 9-tap PCF. ~220 emitters keep only a few percent of the GPU
-    // occupied, so batch time is that serial chain. One thread per corner
-    // (workgroup 256 = 64 particles x 4 corners, same group count) runs the
-    // corners in parallel. Iterations share no state: every loop variable is
-    // written before it is read, there is no return, barrier or atomic in the
-    // loop, and each corner writes its own output slot ((_927*4)+corner).
-    // Off: ARGENT_PARTICLE_CORNERS=0. If an anchor no longer matches, the
-    // shader is left exactly as it was.
-    if(options.vk3dShader==0x4970a593554208baull&&compute&&!options.computeStereo&&particleCornerThreads()){
-        static const Vk3dRule corners{0x4970a593554208baull,false,{
-            {"layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;","layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;",false},
-            {"int _838 = int(gl_GlobalInvocationID.x);","uint argentCorner = gl_LocalInvocationID.x & 3u;\n    int _838 = int(gl_WorkGroupID.x * 64u + (gl_LocalInvocationID.x >> 2u));",false},
-            {"for (uint _1573 = 0u; _1573 < 4u; _1573++)","for (uint _1573 = argentCorner; _1573 < argentCorner + 1u; _1573++)",false},
-        }};
-        auto edited=source;try{applyEternalVk3d(edited,corners);source.swap(edited);}catch(const std::exception&){}
-    }
-    // Same shader: per light, per corner, the shadow lookup is a 9-tap PCF
-    // (weights summing to 144, normalized inside that branch). The shader also
-    // carries id's own single hardware-PCF tap behind a constant `if (false)`.
-    // That path is taken instead: 1 shadow fetch instead of 9 on the serial
-    // chain whose length sets the batch time. The WPR trace showed the
-    // remaining spikes are ~200 ms windows where this async batch's GPU time
-    // grows with the emitter/light load and the frame waits on it.
-    // Off: ARGENT_PARTICLE_PCF=0. Anchor missing/ambiguous: shader unchanged.
+    // Prefer the GPU particle shader's built-in single PCF sample, keeping its native dispatch layout.
     if(options.vk3dShader==0x4970a593554208baull&&compute&&!options.computeStereo&&particleSingleTapShadow()){
         static const Vk3dRule singleTap{0x4970a593554208baull,false,{
             {"if (false)\n                        {\n                            _3261 = textureGrad(sampler2DArrayShadow(","if (true)\n                        {\n                            _3261 = textureGrad(sampler2DArrayShadow(",false},

@@ -162,7 +162,6 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci,c
     const auto runtimeKind=kharvox::classifyOpenXRRuntime(kharvox::activeOpenXRRuntimeManifest());
     const bool steamRuntimeAuxiliary=gameProcess()&&kharvox::shouldPassthroughSteamRuntimeAuxiliary(runtimeKind,nested,app?app:"");
     if(game){argent::installStartupCrashTrace();argent::log(std::string("vkCreateInstance app=")+(app?app:"unknown"));}
-    if(game&&!steamRuntimeAuxiliary)argent::camera::disableDeviceRayTracing();
     if(steamRuntimeAuxiliary)argent::log(std::string("SteamVR auxiliary Vulkan instance passthrough app=")+(app?app:"unknown")+" nested="+std::to_string(nested));
     if(game&&argent::sfs::vrEnabled()&&argent::sfs::sourceRingRequested()){
         auto extent=requestedEyeExtent();
@@ -183,6 +182,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci,c
     if(steamRuntimeAuxiliary)r=create?create(ci,a,out):VK_ERROR_INITIALIZATION_FAILED;
     else if(!game||!argent::xrCreateGameInstance(get,&modified,a,out,r))r=create(&modified,a,out);
     if(r==VK_SUCCESS){
+        if(game)argent::startLogWorker();
         Instance state{*out,get,pg,reinterpret_cast<PFN_vkCreateDevice>(get(*out,"vkCreateDevice")),game,steamRuntimeAuxiliary};
         if(addressDebug){auto messenger=reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(get(*out,"vkCreateDebugUtilsMessengerEXT"));
             VkDebugUtilsMessengerCreateInfoEXT info{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};info.messageSeverity=VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;info.messageType=VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;info.pfnUserCallback=argent::gpuAddressCallback;
@@ -196,6 +196,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance i,const VkAllocationCall
     auto s=instanceOf(key(i));{std::lock_guard<std::recursive_mutex> l(stateMutex);instances.erase(key(i));}
     if(s.addressMessenger)reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(s.gipa(i,"vkDestroyDebugUtilsMessengerEXT"))(i,s.addressMessenger,nullptr);
     if(s.gipa)reinterpret_cast<PFN_vkDestroyInstance>(s.gipa(i,"vkDestroyInstance"))(i,a);
+    if(s.game)argent::stopLogWorker();
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo* ci,const VkAllocationCallbacks* a,VkDevice* out){
     auto c=chain<VkLayerDeviceCreateInfo>(ci->pNext,VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO,VK_LAYER_LINK_INFO);
@@ -405,7 +406,6 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
     char steamDefer[8]{};
     const bool deferSteamXrDevice=i.game&&GetEnvironmentVariableA("ARGENT_STEAMVR_DEFER_XR_DEVICE",steamDefer,sizeof(steamDefer))==1&&steamDefer[0]=='1';
     if(deferSteamXrDevice)argent::log("XR_VULKAN_DEVICE deferred: SteamVR safe-start uses normal game vkCreateDevice");
-    if(i.game&&sfsRequested)argent::camera::deepenParticleRing();
     if(deferSteamXrDevice||!i.game||!argent::xrCreateGameDevice(get,gdpa,i.handle,p,&runtimeModified,&modified,a,out,r))r=create(p,&modified,a,out);
     if(r==VK_SUCCESS){
         auto s=std::make_shared<State>();s->device=*out;s->physical=p;s->instance=i.handle;s->gipa=i.gipa;s->gdpa=gdpa;s->setLoaderData=setData;s->game=i.game;
@@ -441,14 +441,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
         {std::lock_guard<std::recursive_mutex> l(stateMutex);devices[key(*out)]=s;deviceGeneration.fetch_add(1,std::memory_order_release);}
         argent::xrBindGameDevice(*out,gdpa);
     }
-    if(i.game){argent::log("vkCreateDevice result="+std::to_string(r));argent::camera::logDeviceRayTracing();}return r;
+    if(i.game)argent::log("vkCreateDevice result="+std::to_string(r));return r;
 }
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
     auto s=deviceOf(key(d));if(!s)return;
+    if(s->sfs)argent::sfs::GazeVrs::instance().stopWorker(d);
     if(s->game)argent::waitStereoOutput();
     for(auto& m:s->mirrors)m.second->destroy(*s);s->mirrors.clear();
     if(s->game){argent::camera::stop();argent::shutdownXR(d);}
-    if(s->game){s->proc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(d);argent::fencetrace::doneStop();argent::fg::destroyIdle(d);}
+    if(s->game){s->proc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(d);argent::fencetrace::doneStop(d);argent::fg::destroyIdle(d);}
     if(s->sfs)argent::sfs::shutdown(d);
     argent::capture::forgetDevice(d);
     {std::lock_guard<std::recursive_mutex> l(stateMutex);devices.erase(key(d));deviceGeneration.fetch_add(1,std::memory_order_release);}
@@ -695,8 +696,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue q,uint32_t n,const VkSubmit
  VkResult r;{static argent::FrameTiming::Totals driver;argent::FrameTiming timing("gameQueueSubmitDriver",driver);r=s->proc<PFN_vkQueueSubmit>("vkQueueSubmit")(q,n,p,f);}
  // Completion marker: an empty fence-only batch on the same queue (diagnostic only).
  if(r==VK_SUCCESS&&traceSerial&&s->game&&argent::gpuProbe()){
-  argent::fencetrace::DoneFns fns{s->device,s->proc<PFN_vkCreateFence>("vkCreateFence"),s->proc<PFN_vkWaitForFences>("vkWaitForFences"),s->proc<PFN_vkGetFenceStatus>("vkGetFenceStatus"),s->proc<PFN_vkResetFences>("vkResetFences")};
-  if(fns.create&&fns.wait&&fns.status&&fns.reset){const auto marker=argent::fencetrace::doneFence(fns);
+  argent::fencetrace::DoneFns fns{s->device,s->proc<PFN_vkCreateFence>("vkCreateFence"),s->proc<PFN_vkWaitForFences>("vkWaitForFences"),s->proc<PFN_vkGetFenceStatus>("vkGetFenceStatus"),s->proc<PFN_vkResetFences>("vkResetFences"),s->proc<PFN_vkDestroyFence>("vkDestroyFence")};
+  if(fns.create&&fns.wait&&fns.status&&fns.reset&&fns.destroy){const auto marker=argent::fencetrace::doneFence(fns);
    if(marker){if(probeReader)argent::fencetrace::doneAttach(traceSerial,std::move(probeReader));probeReader=nullptr;
     const bool ok=s->proc<PFN_vkQueueSubmit>("vkQueueSubmit")(q,0,nullptr,marker)==VK_SUCCESS;argent::fencetrace::doneSubmitted(marker,traceSerial,ok);if(!ok)argent::fencetrace::doneDetach(traceSerial);}}
  }

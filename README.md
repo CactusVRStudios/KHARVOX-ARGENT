@@ -66,6 +66,12 @@ DOOM Eternal normally applies temporal anti-aliasing, which can make the image l
 
 Disable FSR Upscaling in the launcher when using DLSS. FSR forces the game�s anti-aliasing off, so choose either FSR or DLSS. Compare image clarity, stability and performance in your headset.
 
+### Foveated rendering and DLAA
+
+**VRS: Eye-Tracked / Fixed** is enabled by default on supported NVIDIA GPUs. It keeps full detail around your gaze and reduces shading in the periphery. Headsets without eye tracking use the forward view. Menus and the HUD retain full detail.
+
+For anti-aliasing at native eye resolution, select **DLAA (DLSS at native res)** in the launcher and enable DLSS in the game's graphics settings. DLAA is off by default. ARGENT applies contrast-adaptive sharpening to each eye after DLSS.
+
 ### Desktop Mirror
 
 Enable Desktop Mirror (Right Eye) under Rendering to display the right-eye view on your monitor. This is useful for spectators, screenshots and recording. It is disabled by default.

@@ -135,78 +135,6 @@ void __fastcall finalizeCamera(void* object){
  }
 }
 std::filesystem::path lightCullingTestMarker;
-// Texture streaming pool. The graphics menu's texture-quality setter (0x1414222d0)
-// caps is_poolSize at 4608 MiB (RT off) and applies it with "is_refresh"
-// through the command system (0x144271ba8, vtable +0x48). The streamer reads
-// is_poolSize when it initializes (0x141d400c0). At 2688x2688 per eye the mip
-// demand overruns that pool while moving: evict, re-stream and defrag go onto
-// the GPU each frame. Raise the pool above the menu cap (bounded by
-// is_poolCapacity), then apply it the way the menu does. Steam build only.
-template<class Read,class Set>
-void maintainTexturePool(uintptr_t base,Read read,Set set,bool world){
- static int state=0;static uint64_t lastApply{};
- if(state<0||!world||build::microsoftStore)return;
- if(!state){
-  char env[16]{};const auto n=GetEnvironmentVariableA("ARGENT_TEXTURE_POOL_MB",env,sizeof(env));
-  // Refuted as the traversal-burst cause (BDB387D1): opt-in only now.
-  if(!n||n>=sizeof(env)||(env[0]=='0'&&!env[1])){state=-1;log("ETERNAL_TEXTURE_POOL native=1");return;}
-  state=1;
- }
- const RenderControl pool{0x6b24620,"is_poolSize","",0},capacity{0x6b244e0,"is_poolCapacity","",0};
- int current{},cap{};
- if(!readRenderControl(base,pool,read,current)||!readRenderControl(base,capacity,read,cap)){state=-1;log("ETERNAL_TEXTURE_POOL refused: cvar layout");return;}
- int target=7168;
- {char env[16]{};const auto n=GetEnvironmentVariableA("ARGENT_TEXTURE_POOL_MB",env,sizeof(env));if(n&&n<sizeof(env)){const int v=std::atoi(env);if(v>=1024)target=v;}}
- if(target>cap)target=cap;
- if(current>=target)return;
- const auto now=GetTickCount64();if(lastApply&&now-lastApply<10000)return;lastApply=now;
- const auto text=std::to_string(target);
- const bool accepted=set(reinterpret_cast<void*>(base+0x6b24620),text.c_str(),true);
- int after{};const bool verified=readRenderControl(base,pool,read,after)&&after==target;
- bool refreshed=false;
- if(verified){
-  auto image=reinterpret_cast<const unsigned char*>(base);
-  auto nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(image+reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
-  const uintptr_t lo=base,hi=base+nt->OptionalHeader.SizeOfImage;
-  uintptr_t cmd{},vtable{},buffer{};
-  if(read(base+0x4271ba8,&cmd,sizeof(cmd))&&cmd&&read(cmd,&vtable,sizeof(vtable))&&vtable>=lo&&vtable<hi&&
-     read(vtable+0x48,&buffer,sizeof(buffer))&&buffer>=lo&&buffer<hi){
-   reinterpret_cast<void(__fastcall*)(void*,const char*)>(buffer)(reinterpret_cast<void*>(cmd),"is_refresh\n");
-   refreshed=true;
-  }
- }
- log("ETERNAL_TEXTURE_POOL before="+std::to_string(current)+" requested="+text+" capacity="+std::to_string(cap)+" accepted="+std::to_string(accepted)+" verified="+std::to_string(verified)+" after="+std::to_string(after)+" refresh="+std::to_string(refreshed));
-}
-// GPU particle triangle culling (EXPERIMENT, 2026-12-02; refuted, opt-in via ARGENT_PARTICLE_CULLING=<n>). Traversal spikes line
-// up with the async-compute particle batch: one single-workgroup indirect
-// dispatch per live emitter (loop at 0x141c2ada0), 12-14 ms near the floating
-// coffins, and the game thread waits on that batch. r_gpuParticleCullingOptions
-// (default 15 = frustum|small-triangle|occlusion|alpha) is read every frame
-// (0x141c29db2) and passed to those culling/compaction shaders. 0 turns the
-// per-triangle tests off: the triangles they would discard are off-screen,
-// hidden, sub-pixel or fully transparent, so the image is unchanged; the
-// compacted index buffer is still built. Override: ARGENT_PARTICLE_CULLING=<n>
-// (32 = also skip index compaction). Native: ARGENT_PARTICLE_CULLING=native.
-template<class Read,class Set>
-void maintainParticleCulling(uintptr_t base,Read read,Set set,bool world){
- static int target=-2;static uint64_t lastLog{};
- if(target==-1||!world||build::microsoftStore)return;
- if(target==-2){
-  char env[16]{};const auto n=GetEnvironmentVariableA("ARGENT_PARTICLE_CULLING",env,sizeof(env));
-  // REFUTED as the traversal-spike fix (C4917651, 2026-12-02): opt-in only.
-  if(!n||n>=sizeof(env)||!std::strcmp(env,"native")){target=-1;return;}
-  target=std::atoi(env);if(target<0||target>63){target=-1;return;}
- }
- const RenderControl culling{0x6676d00,"r_gpuParticleCullingOptions","",0};
- int current{};
- if(!readRenderControl(base,culling,read,current)){target=-1;log("ETERNAL_PARTICLE_CULLING refused: cvar layout");return;}
- if(current==target)return;
- const auto text=std::to_string(target);
- const bool accepted=set(reinterpret_cast<void*>(base+build::rva(culling.rva)),text.c_str(),true);
- int after{};const bool verified=readRenderControl(base,culling,read,after)&&after==target;
- const auto now=GetTickCount64();
- if(!lastLog||now-lastLog>=5000){lastLog=now;log("ETERNAL_PARTICLE_CULLING before="+std::to_string(current)+" requested="+text+" accepted="+std::to_string(accepted)+" verified="+std::to_string(verified)+" after="+std::to_string(after));}
-}
 void maintainRenderControls(){
  if(!setCvar)return;
  std::unique_lock<std::mutex> controlLock(controlMutex,std::try_to_lock);
@@ -278,8 +206,6 @@ void maintainRenderControls(){
  enforceRenderControls(cvarBase,read,setCvar,[](const RenderControl& c,bool accepted,int before,bool verified,int after){
   log("ETERNAL_CONTROL name="+std::string(c.name)+" requested="+c.value+" before="+std::to_string(before)+" accepted="+std::to_string(accepted)+" verified="+std::to_string(verified)+" after="+std::to_string(after));
  },selectedFov);
- maintainTexturePool(cvarBase,read,setCvar,gameplayWorld);
- maintainParticleCulling(cvarBase,read,setCvar,gameplayWorld);
 #ifndef ARGENT_CLEAN_RELEASE
  int actualFov{};const bool fovKnown=readRenderControl(cvarBase,renderControls[0],read,actualFov);
  perf::engineFov.store(fovKnown?actualFov:0,std::memory_order_relaxed);perf::fovPhase.store(fovTest.phase,std::memory_order_relaxed);
@@ -492,30 +418,6 @@ uint32_t __fastcall renderWidth(void*){return eyeWidth;}
 uint32_t __fastcall renderHeight(void*){return eyeHeight;}
 }
 bool storeExecutable() noexcept {return approvedStoreImage();}
-// Device-init hardware-RT gate (0x1cc2fa8): if r_enableRayTracing is set, count the
-// 7 RT device extensions and, when all are present, set the RT-capable flag
-// 0x667ec50. The launcher's +r_enableRayTracing 0 is applied after device creation,
-// so that flag stayed set all session and its gated BLAS/AS-pool and geometry
-// paths ran with RT off. Turning the cvar test's je into jmp takes the
-// "RT not requested" path. Runs at vkCreateInstance, before any device query.
-bool disableDeviceRayTracing() noexcept {try{
- static int state=-1;if(state>=0)return state==1;state=0;
- char env[8]{};if(GetEnvironmentVariableA("ARGENT_RT_DEVICE",env,sizeof(env))&&env[0]=='1'){log("ETERNAL_RT_DEVICE gate=native disabled=1");return false;}
- if(!approvedImage()){log("ETERNAL_RT_DEVICE refused: unsupported executable");return false;}
- auto base=reinterpret_cast<unsigned char*>(GetModuleHandleW(nullptr));const auto rv=build::rva(0x1cc2fa8);
- constexpr unsigned char gate[]={0x48,0x8b,0x05,0x11,0x0e,0xa2,0x04,0x39,0x70,0x08,0x74,0x48,0x4c,0x8d,0x0d,0x75,0xb7,0x1e,0x01};
- if(!rv||std::memcmp(base+rv,gate,sizeof(gate))){log("ETERNAL_RT_DEVICE refused: gate signature mismatch");return false;}
- auto site=base+rv+10;DWORD old{};
- if(!VirtualProtect(site,1,PAGE_EXECUTE_READWRITE,&old)){log("ETERNAL_RT_DEVICE refused: protect failed");return false;}
- *reinterpret_cast<volatile unsigned char*>(site)=0xeb;DWORD ignored{};VirtualProtect(site,1,old,&ignored);
- FlushInstructionCache(GetCurrentProcess(),site,1);
- state=1;log("ETERNAL_RT_DEVICE gate=forced-off patched=1 rtCapable="+std::to_string(base[0x667ec50]));return true;
- }catch(...){return false;}}
-void logDeviceRayTracing() noexcept {
- if(build::microsoftStore)return;
- auto base=reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
- log("ETERNAL_RT_DEVICE afterCreateDevice rtCapable="+std::to_string(base[0x667ec50])+" rtActive="+std::to_string(base[0x667ec51]));
-}
 bool installRenderExtent(uint32_t width,uint32_t height) noexcept {try{
  if(eyeWidth)return eyeWidth==width&&eyeHeight==height;
  if(!width||!height||!approvedImage())return false;
@@ -557,31 +459,6 @@ bool installRenderExtent(uint32_t width,uint32_t height) noexcept {try{
  }
  MH_DisableHook(wt);MH_DisableHook(ht);MH_DisableHook(rt);MH_RemoveHook(wt);MH_RemoveHook(ht);MH_RemoveHook(rt);eyeWidth=eyeHeight=0;return false;
  }catch(...){return false;}}
-// The "GPU Particles" async-compute context is built with a 2-slot command
-// ring (0x141BF82B0, ring count = 5th argument), so recording frame N waits
-// on the fence of frame N-1's particle batch (0x141BF8680, called from
-// 0x141C39D50): a long batch stalls the game thread. The class has room for
-// 3 slots and the engine already builds "Post Processes" with 3 (r13d). This
-// makes the particle call site pass r13d (3) instead of r12d (2):
-// 44 89 64 24 20 -> 44 89 6C 24 20 at 0x141CD0C15. Applied before the
-// renderer constructs its contexts (from vkCreateDevice); refused if any
-// verified byte differs or the context already exists. Opt-in: ARGENT_PARTICLE_RING=3.
-bool deepenParticleRing() noexcept {try{
- if(build::microsoftStore)return false;
- // Opt-in only (ARGENT_PARTICLE_RING=3): tested 2026-12-02, did not remove the
- // traversal spikes and three frames in flight disturbed some lights.
- char env[8]{};if(!(GetEnvironmentVariableA("ARGENT_PARTICLE_RING",env,8)==1&&env[0]=='3'))return false;
- const auto base=reinterpret_cast<uint8_t*>(GetModuleHandleW(nullptr));
- auto* store=base+0x1cd0c15;auto* name=base+0x1cd0c1a;auto* call=base+0x1cd0c27;auto* depth=base+0x1cd0bf2;
- const uint8_t storeBytes[]={0x44,0x89,0x64,0x24,0x20},nameBytes[]={0x4c,0x8d,0x05,0x77,0x37,0x1e,0x01},callBytes[]={0xe8,0x84,0x76,0xf2,0xff},depthBytes[]={0x45,0x8d,0x6c,0x24,0x01};
- if(store[2]==0x6c&&!std::memcmp(store,storeBytes,2)){return true;}
- if(std::memcmp(store,storeBytes,5)||std::memcmp(name,nameBytes,7)||std::memcmp(call,callBytes,5)||std::memcmp(depth,depthBytes,5)){log("PARTICLE_RING refused: signature mismatch");return false;}
- if(std::strcmp(reinterpret_cast<const char*>(base+0x2eb4398),"GPU Particles")){log("PARTICLE_RING refused: context name mismatch");return false;}
- if(*reinterpret_cast<void* volatile*>(base+0x667f1c8)){log("PARTICLE_RING refused: context already built");return false;}
- DWORD old{};if(!VirtualProtect(store,5,PAGE_EXECUTE_READWRITE,&old)){log("PARTICLE_RING refused: protect failed");return false;}
- store[2]=0x6c;DWORD ignored{};VirtualProtect(store,5,old,&ignored);FlushInstructionCache(GetCurrentProcess(),store,5);
- log("PARTICLE_RING depth=3 (GPU Particles compute ring, was 2)");return true;
-}catch(...){return false;}}
 bool install() noexcept {try{
  if(installed)return true;
  if(!approvedImage()){log("ETERNAL_HOOK refused: unsupported executable hash");return false;}

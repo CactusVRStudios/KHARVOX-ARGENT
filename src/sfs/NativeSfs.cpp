@@ -15,6 +15,7 @@
 #include "CommandBindings.h"
 #include "RecordingCache.h"
 #include "DescriptorCountCache.h"
+#include "FrameParamBinding.h"
 #include "UnlockedDriverScope.h"
 #include "ShaderCompiler.h"
 #include "PortableUiIdentity.h"
@@ -36,18 +37,26 @@
 
 
 #include <windows.h>
+#include <algorithm>
 #include <array>
+#include <string>
+#include <unordered_set>
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
 #include <type_traits>
+#include "GazeVrs.h"
+#include "DlssSharpen.h"
 
+namespace argent {void logFlush();}
 namespace argent::sfs {
 using namespace kharvox::sfs;
 namespace handDepth=kharvox::hands;
@@ -77,6 +86,12 @@ struct CommandState {
     struct GpuPass {uint64_t pass{},pipelineFirst{},pipelineLast{},draws{};uint32_t width{},height{},begin{},end{},compute{},x{},y{},z{};};
     std::array<GpuPass,16> gpuPasses{};unsigned gpuPassCount{},gpuRegionsSeen{},gpuPoints{},gpuEnd{};int gpuActivePass=-1;
     bool stereo{},waterEligible{},captureGraphicsQueue{};
+    // Extended logging: compute dispatches per pipeline {direct, indirect, direct groups}.
+    std::unordered_map<VkPipeline,std::array<uint64_t,3>> dispatchTally;
+    // Extended logging: GPU timestamp probe (see probeMark).
+    struct ProbeOp{uint64_t object{},bytes{};const void* site[3]{};uint32_t x{},y{},z{};int readback=-1;uint8_t kind{};bool stereo{};};
+    int probePool=-1;uint32_t probeReadbacks{};bool probeInPass{},probeOverflow{};std::vector<ProbeOp> probeOps;
+    bool serialCompute{};uint32_t serialDispatches{};
     VkPipeline compute{};
     VkPipeline graphics{};
     PipelineSnapshot graphicsInfo{},computeInfo{};
@@ -96,6 +111,15 @@ struct CommandState {
     std::vector<VkImageMemoryBarrier> fgPassWrites;
     std::vector<handDepth::HandSceneTarget> fgPassTargets;
 };
+// Frame-parameter uniform ring: enough slots that, by the time a slot is
+// reused, the GPU work from when it was last written is expected to have long
+// retired under normal frame pacing (VR runtimes keep queue depth shallow for
+// latency). This is a deliberate bound, not a proof: unlike a fence wait, nothing
+// detects a slot still being read if the GPU is ever buffered deeper than this.
+// The failure mode is bounded to that one small struct, for one frame, on the
+// readers still using the stale slot: at most a brief, self-correcting visual
+// glitch in the eye projection, never a hang, a crash, or corruption elsewhere.
+inline constexpr uint32_t kFrameParamSlots = 4;
 struct State : std::enable_shared_from_this<State> {
     PFN_vkGetDeviceProcAddr resolver{};float timestampPeriod{};std::vector<uint32_t> timestampBits;
     std::unordered_map<VkCommandPool,uint32_t> poolFamilies;
@@ -105,6 +129,7 @@ struct State : std::enable_shared_from_this<State> {
     std::atomic<uint64_t> commandRetirement{1};
     std::atomic<uint64_t> commandCacheMisses{},passCacheMisses{},framebufferCacheMisses{};
     std::atomic<uint64_t> passRetirement{1},framebufferRetirement{1};
+    std::unordered_map<VkRenderPass,uint32_t> vrsSubpasses; // subpasses with depth + colour: the scene passes VRS may coarsen
     std::atomic<uint64_t> pipelineLayoutRetirement{1};
     std::atomic<uint64_t> pipelineRetirement{1},pipelineCacheMisses{};
     std::atomic<bool> loggedNativePipelineBind{};
@@ -125,7 +150,8 @@ struct State : std::enable_shared_from_this<State> {
     std::unordered_map<VkQueryPool,VkQueryType> queryPools;
     std::atomic<uint64_t> stereoTimestamps{};
     std::atomic<uint64_t> stereoOcclusion{};
-    VkBuffer params{};VkDeviceMemory paramsMemory{};
+    VkBuffer params{};VkDeviceMemory paramsMemory{};void* paramsMapped{};
+    VkDeviceSize paramsSlotStride{};uint32_t paramsSlot{};
     EyeUniforms pendingUniforms{};
     FramePose pendingPose{},renderPose{};
     std::unordered_map<VkImage,FramePose> imagePoses;
@@ -138,7 +164,7 @@ struct State : std::enable_shared_from_this<State> {
     uint64_t sourcePoseSamples{};
     bool pending{},completed{true},frameValid{};
     bool profileTiming{};
-    uint64_t profiledFrames{},retireNs{},uploadNs{},maxRetireNs{};
+    uint64_t profiledFrames{},uploadNs{};
     std::atomic<uint64_t> pipelineBuilds{},pipelineBuildWallNs{},pipelineBuildCpuUs{},pipelineBuildCpuSamples{},pipelineBuildCompileNs{},pipelineBuildDriverNs{},pipelineBuildLockNs{},pipelineBuildMaxNs{};
     std::unordered_map<VkShaderModule,std::vector<uint32_t>> shaders;
     std::unordered_map<std::string,VkShaderModule> compiled;
@@ -154,6 +180,10 @@ struct State : std::enable_shared_from_this<State> {
     std::unordered_map<VkFramebuffer,bool> framebufferStereo;
     std::unordered_map<VkPipeline,VkPipeline> stereoPipelines;
     std::unordered_map<VkPipeline,bool> computeStereo;
+    std::unordered_map<VkPipeline,uint64_t> computeProfile;
+    // Extended logging: timestamp pools and indirect readback for the GPU probe.
+    std::mutex probeMutex;std::vector<VkQueryPool> probePools;std::vector<uint8_t> probeBusy;std::unordered_set<VkBuffer> probeIndirect;
+    VkBuffer probeBuffer{};VkDeviceMemory probeMemory{};const uint32_t* probeMapped{};float probePeriod{};std::vector<uint32_t> probeBits;bool probeExhaustedLogged{},probeShutdown{};
     std::unordered_map<VkPipeline,std::array<VkPipeline,2>> indirectPipelines;
     std::unordered_map<VkFramebuffer,bool> mixedFramebuffers;
     std::atomic<uint64_t> indirectMono{},indirectStereo{},mixedPasses{};
@@ -228,7 +258,7 @@ template<class T>State* state(T handle){
 #define RESULT_END }catch(const std::exception& e){note(std::string(__FUNCTION__)+": "+e.what());return VK_ERROR_INITIALIZATION_FAILED;}
 // Command hooks cannot return VkResult. Fail the owned diagnostic process on an
 // unsupported command rather than record an invalid command or wait forever.
-[[noreturn]] void commandFailure(const char* message){note(message);RaiseFailFastException(nullptr,nullptr,0);std::terminate();}
+[[noreturn]] void commandFailure(const char* message){note(message);argent::logFlush();RaiseFailFastException(nullptr,nullptr,0);std::terminate();}
 #define HOOK_BUCKET(path) static CommandCpuTiming::Bucket bucket{__FUNCTION__,path};static const bool registered=(CommandCpuTiming::registerBucket(bucket),true);CommandCpuTiming timing(&bucket);
 #define COMMAND_BEGIN try {HOOK_BUCKET("metadata") auto s=state(cb);timing.resolved();std::shared_lock<std::shared_mutex> lock(s->mutex);timing.acquired();
 #define COMMAND_END }catch(const std::exception& e){const auto message=std::string(__FUNCTION__)+": "+e.what();commandFailure(message.c_str());}
@@ -315,8 +345,8 @@ VKAPI_ATTR VkResult VKAPI_CALL createShader(VkDevice d,const VkShaderModuleCreat
     auto r=FN(vkCreateShaderModule)(d,i,a,out);if(r==VK_SUCCESS)s->shaders[*out]={i->pCode,i->pCode+i->codeSize/4};return r;
 RESULT_END}
 VKAPI_ATTR void VKAPI_CALL destroyShader(VkDevice d,VkShaderModule shader,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->shaders.erase(shader);FN(vkDestroyShaderModule)(d,shader,a);}
-VKAPI_ATTR VkResult VKAPI_CALL captureCreateBuffer(VkDevice d,const VkBufferCreateInfo* i,const VkAllocationCallbacks* a,VkBuffer* out){auto s=state(d);auto info=*i;if(s->waterCapture&&(info.usage&(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)))info.usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;auto r=FN(vkCreateBuffer)(d,&info,a,out);if(r==VK_SUCCESS&&s->waterCapture)s->waterCapture->buffer(*out,info);return r;}
-VKAPI_ATTR void VKAPI_CALL captureDestroyBuffer(VkDevice d,VkBuffer b,const VkAllocationCallbacks* a){auto s=state(d);if(s->waterCapture)s->waterCapture->forgetBuffer(b);FN(vkDestroyBuffer)(d,b,a);}
+VKAPI_ATTR VkResult VKAPI_CALL captureCreateBuffer(VkDevice d,const VkBufferCreateInfo* i,const VkAllocationCallbacks* a,VkBuffer* out){auto s=state(d);auto info=*i;const bool probeIndirect=false;if(probeIndirect)info.usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;if(s->waterCapture&&(info.usage&(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)))info.usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;auto r=FN(vkCreateBuffer)(d,&info,a,out);if(r==VK_SUCCESS&&probeIndirect){std::lock_guard<std::mutex> l(s->probeMutex);s->probeIndirect.insert(*out);}if(r==VK_SUCCESS&&s->waterCapture)s->waterCapture->buffer(*out,info);return r;}
+VKAPI_ATTR void VKAPI_CALL captureDestroyBuffer(VkDevice d,VkBuffer b,const VkAllocationCallbacks* a){auto s=state(d);if(argent::gpuProbe()){std::lock_guard<std::mutex> l(s->probeMutex);s->probeIndirect.erase(b);}if(s->waterCapture)s->waterCapture->forgetBuffer(b);FN(vkDestroyBuffer)(d,b,a);}
 VKAPI_ATTR void VKAPI_CALL captureUpdateSets(VkDevice d,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t count,const VkCopyDescriptorSet* copies){auto s=state(d);FN(vkUpdateDescriptorSets)(d,n,writes,count,copies);if(s->waterCapture)s->waterCapture->update(n,writes,count,copies);}
 VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice d,const VkImageCreateInfo* i,const VkAllocationCallbacks* a,VkImage* out){RESULT_BEGIN
     auto info=*i;
@@ -345,9 +375,10 @@ VKAPI_ATTR VkResult VKAPI_CALL createPass(VkDevice d,const VkRenderPassCreateInf
     }input.pAttachments=attachments.data();}
     RenderPassPlan plan(input,true);if(!plan.valid())return VK_ERROR_FEATURE_NOT_PRESENT;
     auto r=FN(vkCreateRenderPass)(d,&input,a,out);if(r!=VK_SUCCESS)return r;VkRenderPass stereo{};r=FN(vkCreateRenderPass)(d,&plan.info(),a,&stereo);
-    if(r!=VK_SUCCESS){FN(vkDestroyRenderPass)(d,*out,a);*out=VK_NULL_HANDLE;return r;}s->passes[*out]=stereo;s->fgPassLayouts[*out]=argent::fg::finalLayouts(input);s->fgPassWrites[*out]=argent::fg::finalLayouts(input,true);handDepth::handSceneRenderPassCreated(*out,input);if(s->waterCapture)s->waterCapture->renderPass(*out,input);return VK_SUCCESS;
+    if(r!=VK_SUCCESS){FN(vkDestroyRenderPass)(d,*out,a);*out=VK_NULL_HANDLE;return r;}{uint32_t mask=0;for(uint32_t k=0;k<input.subpassCount&&k<32;++k){const auto& sp=input.pSubpasses[k];bool colour=false;for(uint32_t c=0;c<sp.colorAttachmentCount;++c)colour|=sp.pColorAttachments[c].attachment!=VK_ATTACHMENT_UNUSED;
+        if(colour&&sp.pDepthStencilAttachment&&sp.pDepthStencilAttachment->attachment!=VK_ATTACHMENT_UNUSED)mask|=1u<<k;}s->vrsSubpasses[*out]=mask;}s->passes[*out]=stereo;s->fgPassLayouts[*out]=argent::fg::finalLayouts(input);s->fgPassWrites[*out]=argent::fg::finalLayouts(input,true);handDepth::handSceneRenderPassCreated(*out,input);if(s->waterCapture)s->waterCapture->renderPass(*out,input);return VK_SUCCESS;
 RESULT_END}
-VKAPI_ATTR void VKAPI_CALL destroyPass(VkDevice d,VkRenderPass pass,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->passRetirement.fetch_add(1,std::memory_order_release);s->fgPassLayouts.erase(pass);s->fgPassWrites.erase(pass);handDepth::handSceneRenderPassDestroyed(pass);if(s->waterCapture)s->waterCapture->forgetPass(pass);auto it=s->passes.find(pass);if(it!=s->passes.end()){FN(vkDestroyRenderPass)(d,it->second,a);s->passes.erase(it);}FN(vkDestroyRenderPass)(d,pass,a);}
+VKAPI_ATTR void VKAPI_CALL destroyPass(VkDevice d,VkRenderPass pass,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->passRetirement.fetch_add(1,std::memory_order_release);s->fgPassLayouts.erase(pass);s->fgPassWrites.erase(pass);s->vrsSubpasses.erase(pass);handDepth::handSceneRenderPassDestroyed(pass);if(s->waterCapture)s->waterCapture->forgetPass(pass);auto it=s->passes.find(pass);if(it!=s->passes.end()){FN(vkDestroyRenderPass)(d,it->second,a);s->passes.erase(it);}FN(vkDestroyRenderPass)(d,pass,a);}
 VKAPI_ATTR VkResult VKAPI_CALL createFramebuffer(VkDevice d,const VkFramebufferCreateInfo* i,const VkAllocationCallbacks* a,VkFramebuffer* out){RESULT_BEGIN
     auto info=*i;bool stereo=i->attachmentCount!=0;
     if(i->flags&VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -369,9 +400,14 @@ VKAPI_ATTR VkResult VKAPI_CALL createLayout(VkDevice d,const VkDescriptorSetLayo
     std::vector<VkDescriptorSetLayoutBinding> bindings;if(i->bindingCount)bindings.assign(i->pBindings,i->pBindings+i->bindingCount);uint32_t dynamic=0;
     for(const auto& b:bindings){if(b.descriptorType==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC||b.descriptorType==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)dynamic+=b.descriptorCount;}
     if(i->pNext)throw std::runtime_error("SFS descriptor layout extension chain not supported by probe");
+    // Always one past the highest binding already in the layout, never just
+    // the lowest free number: vkCmdBindDescriptorSets orders pDynamicOffsets
+    // by ascending binding number within each set, and the frame-parameter
+    // ring (see spliceFrameSlotOffset) only works if our injected dynamic
+    // offset is guaranteed to sort last, after every one of the game's own.
     uint32_t reserved=0;
-    while(std::any_of(bindings.begin(),bindings.end(),[&](auto& b){return b.binding==reserved;})){if(reserved==UINT32_MAX)throw std::runtime_error("No free projection binding");++reserved;}
-    for(uint32_t binding:{reserved})bindings.push_back({binding,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_COMPUTE_BIT,nullptr});auto info=*i;info.bindingCount=uint32_t(bindings.size());info.pBindings=bindings.data();auto r=FN(vkCreateDescriptorSetLayout)(d,&info,a,out);if(r==VK_SUCCESS){s->dynamicCounts[*out]=dynamic;s->layoutBindings[*out]=reserved;if(s->waterCapture)s->waterCapture->layout(*out,*i);}return r;
+    for(const auto& b:bindings)if(b.binding>=reserved){if(b.binding==UINT32_MAX)throw std::runtime_error("No free projection binding");reserved=b.binding+1;}
+    for(uint32_t binding:{reserved})bindings.push_back({binding,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,1,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT|VK_SHADER_STAGE_COMPUTE_BIT,nullptr});auto info=*i;info.bindingCount=uint32_t(bindings.size());info.pBindings=bindings.data();auto r=FN(vkCreateDescriptorSetLayout)(d,&info,a,out);if(r==VK_SUCCESS){s->dynamicCounts[*out]=dynamic+1;s->layoutBindings[*out]=reserved;if(s->waterCapture)s->waterCapture->layout(*out,*i);}return r;
 RESULT_END}
 VKAPI_ATTR void VKAPI_CALL destroyLayout(VkDevice d,VkDescriptorSetLayout layout,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->dynamicCounts.erase(layout);s->layoutBindings.erase(layout);if(s->waterCapture)s->waterCapture->forgetLayout(layout);FN(vkDestroyDescriptorSetLayout)(d,layout,a);}
 VKAPI_ATTR VkResult VKAPI_CALL createPipelineLayout(VkDevice d,const VkPipelineLayoutCreateInfo* i,const VkAllocationCallbacks* a,VkPipelineLayout* out){RESULT_BEGIN
@@ -380,14 +416,17 @@ RESULT_END}
 VKAPI_ATTR void VKAPI_CALL destroyPipelineLayout(VkDevice d,VkPipelineLayout layout,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->pipelineLayoutRetirement.fetch_add(1,std::memory_order_release);s->pipelineDynamicCounts.erase(layout);s->pipelineBindings.erase(layout);FN(vkDestroyPipelineLayout)(d,layout,a);}
 VKAPI_ATTR VkResult VKAPI_CALL createPool(VkDevice d,const VkDescriptorPoolCreateInfo* i,const VkAllocationCallbacks* a,VkDescriptorPool* out){RESULT_BEGIN
     if(i->maxSets>UINT32_MAX/2)return VK_ERROR_OUT_OF_HOST_MEMORY;
-    std::vector<VkDescriptorPoolSize> sizes;if(i->poolSizeCount)sizes.assign(i->pPoolSizes,i->pPoolSizes+i->poolSizeCount);sizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,i->maxSets});auto info=*i;info.poolSizeCount=uint32_t(sizes.size());info.pPoolSizes=sizes.data();return FN(vkCreateDescriptorPool)(d,&info,a,out);
+    std::vector<VkDescriptorPoolSize> sizes;if(i->poolSizeCount)sizes.assign(i->pPoolSizes,i->pPoolSizes+i->poolSizeCount);sizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,i->maxSets});auto info=*i;info.poolSizeCount=uint32_t(sizes.size());info.pPoolSizes=sizes.data();return FN(vkCreateDescriptorPool)(d,&info,a,out);
 RESULT_END}
 VKAPI_ATTR VkResult VKAPI_CALL allocateSets(VkDevice d,const VkDescriptorSetAllocateInfo* i,VkDescriptorSet* out){RESULT_BEGIN
     auto r=FN(vkAllocateDescriptorSets)(d,i,out);if(r!=VK_SUCCESS)return r;
     if(s->waterCapture)s->waterCapture->allocateSets(*i,out);
+    // range is one slot's worth of real data; which physical slot is actually
+    // read is selected per draw by the dynamic offset bindSets() appends (see
+    // spliceFrameSlotOffset), not by this fixed binding.
     VkDescriptorBufferInfo buffer{s->params,0,sizeof(EyeUniforms)};
     std::vector<VkWriteDescriptorSet> writes(size_t(i->descriptorSetCount));
-    for(uint32_t j=0;j<i->descriptorSetCount;++j){s->setPools.insert(i->descriptorPool,out[j]);s->setDynamicCounts[out[j]]=s->dynamicCounts.at(i->pSetLayouts[j]);for(uint32_t k=0;k<1;++k){auto& w=writes[size_t(j)];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=out[j];w.dstBinding=s->layoutBindings.at(i->pSetLayouts[j]);w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;w.pBufferInfo=&buffer;}}
+    for(uint32_t j=0;j<i->descriptorSetCount;++j){s->setPools.insert(i->descriptorPool,out[j]);s->setDynamicCounts[out[j]]=s->dynamicCounts.at(i->pSetLayouts[j]);for(uint32_t k=0;k<1;++k){auto& w=writes[size_t(j)];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;w.dstSet=out[j];w.dstBinding=s->layoutBindings.at(i->pSetLayouts[j]);w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;w.pBufferInfo=&buffer;}}
     FN(vkUpdateDescriptorSets)(d,uint32_t(writes.size()),writes.data(),0,nullptr);return VK_SUCCESS;
 RESULT_END}
 void forgetPool(State* s,VkDescriptorPool pool){
@@ -432,13 +471,18 @@ VKAPI_ATTR VkResult VKAPI_CALL graphics(VkDevice d,VkPipelineCache cache,uint32_
             }
         }
         const bool skipProjection=s->configuration.projectDepthOnly&&(!info.pDepthStencilState||!info.pDepthStencilState->depthTestEnable);
-        auto monoStages=stages;bool captureMaterial=false;
+        auto monoStages=stages;bool captureMaterial=false,uiPipeline=false;
         for(size_t k=0;k<stages.size();++k){auto& stage=stages[k];const auto original=stage.module;
             const auto& code=s->shaders.at(original);const auto variant=profileHash(code.data(),uint32_t(code.size()*4),seed);bool compute{};
             captureMaterial|=argent::gpuCrashDiagnostics()&&stage.stage==VK_SHADER_STAGE_FRAGMENT_BIT&&profileHash(code.data(),uint32_t(code.size()*4))==0xd300c0135fbca8b0ull;
             if(buildStart){if(k)shaderHashes+=',';shaderHashes+=std::to_string(stage.stage)+":"+shaderKey(profileHash(code.data(),uint32_t(code.size()*4)));}
             stage.module=compiledModule(s,original,variant,compute,s->pipelineBindings.at(info.layout),skipProjection,-1,false,&compileNs);
             monoStages[k].module=compiledModule(s,original,variant,compute,s->pipelineBindings.at(info.layout),skipProjection,-1,true,&compileNs);
+            // HUD / menu / screen-space UI draws keep full shading rate (no gaze VRS).
+            if(stage.stage==VK_SHADER_STAGE_VERTEX_BIT&&!s->configuration.screenUiShaders.empty()){
+                const auto h=profileHash(code.data(),uint32_t(code.size()*4));auto alias=s->uiAliases.find(h);
+                uiPipeline=s->configuration.screenUiShaders.count(h)!=0||(alias!=s->uiAliases.end()&&alias->second&&s->configuration.screenUiShaders.count(alias->second)!=0);
+            }
         }
         if(captureMaterial&&s->materialCaptureCount++>=128){
             if(s->materialCaptureCount==129)note("MATERIAL_PIPELINE_CAPTURE skipped=128-pipeline-limit");
@@ -455,6 +499,8 @@ VKAPI_ATTR VkResult VKAPI_CALL graphics(VkDevice d,VkPipelineCache cache,uint32_
          const auto started=s->profileTiming?CommandCpuTiming::now():0;
          auto r=FN(vkCreateGraphicsPipelines)(d,materialCache.cache(cache),1,&info,a,&out[j]);if(r!=VK_SUCCESS){note("PIPELINE_CREATE_FAILED kind=graphics variant=mono result="+std::to_string(r)+" shaders="+shaderHashes);return r;}
          info.pStages=stages.data();info.renderPass=stereoPass;
+         GazeVrs::PipelineChain vrsChain;
+         {auto mask=s->vrsSubpasses.find(infos[j].renderPass);if(!uiPipeline&&mask!=s->vrsSubpasses.end()&&info.subpass<32&&(mask->second>>info.subpass&1u))GazeVrs::instance().apply(info,vrsChain);}
          r=FN(vkCreateGraphicsPipelines)(d,materialCache.cache(cache),1,&info,a,&stereo);
          if(r!=VK_SUCCESS){note("PIPELINE_CREATE_FAILED kind=graphics variant=stereo result="+std::to_string(r)+" shaders="+shaderHashes);FN(vkDestroyPipeline)(d,out[j],a);out[j]=VK_NULL_HANDLE;return r;}
          if(materialCache.active())try{
@@ -475,6 +521,52 @@ VKAPI_ATTR VkResult VKAPI_CALL graphics(VkDevice d,VkPipelineCache cache,uint32_
         recordPipelineBuild(s,"graphics",shaderHashes,buildStart,cpuStart,j==0?batchLockNs:0,compileNs,driverNs);
     }return VK_SUCCESS;
 RESULT_END}
+// ---- GPU particle emitter serialization ------------------------------------
+// The engine's async-compute frame batch simulates GPU particles with one
+// one-workgroup vkCmdDispatchIndirect per live emitter (emitterIndirectArgs,
+// loop at DOOMEternalx64vk.exe+0x1c2ada0), with no barrier between them. Near
+// the floating-coffin section ~220 emitters are live, and the overlapping
+// dispatches take 12-14 ms instead of ~4 ms when run one after another. The
+// game thread waits on that batch's fence after the next acquire, which is the
+// CPU frametime spike. A compute->compute barrier before each emitter dispatch
+// makes them run in order. Same shader, same results, no setting changed.
+// REFUTED in play (2026-12-02: constant half-rate). Opt-in only: ARGENT_PARTICLE_SERIAL=1.
+std::array<std::atomic<VkPipeline>,16> serialPipelines{};
+std::atomic<uint64_t> serialBarriers{};
+bool particleSerialEnabled(){static const bool enabled=[]{char value[8]{};return GetEnvironmentVariableA("ARGENT_PARTICLE_SERIAL",value,8)==1&&value[0]=='1';}();return enabled;}
+bool isParticleEmitterShader(uint64_t profile){return shaderKey(profile).rfind("4970a5935542",0)==0;}
+bool isSerialPipeline(VkPipeline p){if(!p)return false;for(const auto& slot:serialPipelines)if(slot.load(std::memory_order_relaxed)==p)return true;return false;}
+void addSerialPipeline(VkPipeline p,uint64_t profile){
+    for(auto& slot:serialPipelines){VkPipeline empty{};if(slot.compare_exchange_strong(empty,p)){note("ETERNAL_PARTICLE_SERIAL pipeline="+std::to_string(reinterpret_cast<uint64_t>(p))+" shader="+shaderKey(profile));return;}}
+    note("ETERNAL_PARTICLE_SERIAL table-full shader="+shaderKey(profile));
+}
+void removeSerialPipeline(VkPipeline p){for(auto& slot:serialPipelines){VkPipeline expected=p;if(p&&slot.compare_exchange_strong(expected,VkPipeline{}))return;}}
+
+// ---- Async-compute dispatch ordering ---------------------------------------
+// The frame-end async-compute batch (DOOMEternalx64vk.exe+0x1c39d19, compute-only
+// queue family) simulates GPU particles with one single-workgroup indirect
+// dispatch per live emitter and no barriers between them. The game thread
+// waits on that batch right after the next acquire. Left to overlap, ~220
+// emitters take a median 11.8 ms (p90 15.4) after main graphics completes.
+// The GPU-probe build drained the pipe before every op in that batch (a
+// bottom-of-pipe timestamp each) and the same 200-250 emitter frames took
+// 5.3 ms. This reproduces that ordering without the probe: an execution and
+// memory barrier before every dispatch after the first in command buffers
+// recorded for compute-only queue families. It only adds ordering, so the
+// results are identical. REFUTED in play (FB97DF5F, 2026-12-02): much worse. Opt-in only: ARGENT_COMPUTE_SERIAL=1.
+std::atomic<uint64_t> computeSerialBarriers{};
+bool computeSerialEnabled(){static const bool enabled=[]{char value[8]{};const auto n=GetEnvironmentVariableA("ARGENT_COMPUTE_SERIAL",value,8);const bool on=n==1&&value[0]=='1';note(std::string("ETERNAL_COMPUTE_SERIAL enabled=")+(on?"1":"0"));return on;}();return enabled;}
+void computeSerialBarrier(State* s,VkCommandBuffer cb,CommandState& c){
+    if(!c.serialCompute)return;
+    if(c.serialDispatches++==0)return;
+    VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    order.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
+    order.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    FN(vkCmdPipelineBarrier)(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0,1,&order,0,nullptr,0,nullptr);
+    const auto n=computeSerialBarriers.fetch_add(1,std::memory_order_relaxed)+1;
+    if(n==1||n==100000||n==1000000)note("ETERNAL_COMPUTE_SERIAL barriers="+std::to_string(n));
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL compute(VkDevice d,VkPipelineCache cache,uint32_t count,const VkComputePipelineCreateInfo* infos,const VkAllocationCallbacks* a,VkPipeline* out){try {const auto requestNs=argent::cleanRelease?0:CommandCpuTiming::now();auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);const auto batchLockNs=argent::cleanRelease?0:CommandCpuTiming::now()-requestNs;
     for(uint32_t j=0;j<count;++j)out[j]=VK_NULL_HANDLE;
     for(uint32_t j=0;j<count;++j){
@@ -499,7 +591,8 @@ VKAPI_ATTR VkResult VKAPI_CALL compute(VkDevice d,VkPipelineCache cache,uint32_t
         if(started){driverNs=CommandCpuTiming::now()-started;const auto ms=double(driverNs)/1000000.;if(ms>=2)note("pipeline driver type=compute variants="+std::to_string(indirect?3:1)+" wallMs="+std::to_string(ms));}
         }
         if(indirect)s->indirectPipelines[out[j]]=eyes;
-        s->computeStereo[out[j]]=stereo;
+        s->computeStereo[out[j]]=stereo;s->computeProfile[out[j]]=profile;
+        if(particleSerialEnabled()&&isParticleEmitterShader(profile))addSerialPipeline(out[j],profile);
         if(s->waterCapture)s->waterCapture->pipeline(out[j],profile);
         if(profile==0x24abb0e76a065289ull)note("WATER_DISPATCH mode=per-eye shader="+shaderKey(profile));
         if(s->checkpoint){registerMarker(s,out[j],label);for(unsigned eye=0;eye<2;++eye)if(eyes[eye])registerMarker(s,eyes[eye],label+" eye="+std::to_string(eye));}
@@ -507,7 +600,92 @@ VKAPI_ATTR VkResult VKAPI_CALL compute(VkDevice d,VkPipelineCache cache,uint32_t
         recordPipelineBuild(s,"compute",shaderHash,buildStart,cpuStart,j==0?batchLockNs:0,compileNs,driverNs);
     }return VK_SUCCESS;
 RESULT_END}
-VKAPI_ATTR void VKAPI_CALL destroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);if(s->waterCapture)s->waterCapture->forgetPipeline(pipeline);handDepth::handScenePipelineDestroyed(pipeline);s->pipelineRetirement.fetch_add(1,std::memory_order_release);auto it=s->stereoPipelines.find(pipeline);if(it!=s->stereoPipelines.end()){FN(vkDestroyPipeline)(d,it->second,a);s->stereoPipelines.erase(it);}auto indirect=s->indirectPipelines.find(pipeline);if(indirect!=s->indirectPipelines.end()){for(auto eye:indirect->second)FN(vkDestroyPipeline)(d,eye,a);s->indirectPipelines.erase(indirect);}s->computeStereo.erase(pipeline);FN(vkDestroyPipeline)(d,pipeline,a);}
+VKAPI_ATTR void VKAPI_CALL destroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);if(s->waterCapture)s->waterCapture->forgetPipeline(pipeline);handDepth::handScenePipelineDestroyed(pipeline);s->pipelineRetirement.fetch_add(1,std::memory_order_release);auto it=s->stereoPipelines.find(pipeline);if(it!=s->stereoPipelines.end()){FN(vkDestroyPipeline)(d,it->second,a);s->stereoPipelines.erase(it);}auto indirect=s->indirectPipelines.find(pipeline);if(indirect!=s->indirectPipelines.end()){for(auto eye:indirect->second)FN(vkDestroyPipeline)(d,eye,a);s->indirectPipelines.erase(indirect);}s->computeStereo.erase(pipeline);s->computeProfile.erase(pipeline);removeSerialPipeline(pipeline);FN(vkDestroyPipeline)(d,pipeline,a);}
+
+// ---- GPU probe (extended logging only) ---------------------------------------
+// Each graphics/compute primary command buffer gets a private timestamp pool. A
+// bottom-of-pipe timestamp is written before every dispatch, copy, clear, barrier
+// and render pass (never inside a pass), so the interval to the next mark is the
+// GPU cost of that command. Dispatches and passes also keep the engine call site;
+// indirect dispatches copy their group counts into a readback buffer.
+constexpr uint32_t kProbeQueries=1024,kProbeReadbacks=64,kProbePools=128;
+enum ProbeKind:uint8_t{PK_Dispatch=1,PK_Indirect,PK_Barrier,PK_Clear,PK_CopyImage,PK_Blit,PK_Resolve,PK_Upload,PK_CopyBuffer,PK_Fill,PK_UpdateBuffer,PK_Download,PK_WaitEvents,PK_PassBegin,PK_PassEnd};
+const char* probeKindName(uint8_t k){static const char* names[]={"?","D","I","BAR","CLR","CPI","BLT","RSV","UPL","CPB","FIL","UPB","DNL","WEV","PASS","PEND"};return k<16?names[k]:"?";}
+std::pair<uintptr_t,uintptr_t> probeModuleRange(const void* address){
+    HMODULE m{};if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(address),&m)||!m)return {0,0};
+    const auto base=reinterpret_cast<uintptr_t>(m);const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(m);const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS*>(base+dos->e_lfanew);
+    return {base,base+nt->OptionalHeader.SizeOfImage};
+}
+void probeSites(const void** out){
+    static const auto self=probeModuleRange(reinterpret_cast<const void*>(&probeSites));
+    static const auto loader=[]{HMODULE m=GetModuleHandleW(L"vulkan-1.dll");return m?probeModuleRange(m):std::pair<uintptr_t,uintptr_t>{0,0};}();
+    void* stack[20]{};const auto n=RtlCaptureStackBackTrace(1,20,stack,nullptr);unsigned k=0;
+    for(USHORT i=0;i<n&&k<3;++i){const auto a=reinterpret_cast<uintptr_t>(stack[i]);if((a>=self.first&&a<self.second)||(a>=loader.first&&a<loader.second))continue;out[k++]=stack[i];}
+}
+std::string probeSiteName(const void* address){
+    if(!address)return "-";HMODULE m{};char text[96]{};
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(address),&m)||!m){snprintf(text,sizeof(text),"0x%llx",static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address)));return text;}
+    const auto offset=static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address)-reinterpret_cast<uintptr_t>(m));
+    if(m==GetModuleHandleW(nullptr)){snprintf(text,sizeof(text),"+0x%llx",offset);return text;}
+    wchar_t path[MAX_PATH]{};GetModuleFileNameW(m,path,MAX_PATH);std::wstring name(path);const auto slash=name.find_last_of(L"\\/");if(slash!=std::wstring::npos)name.erase(0,slash+1);
+    std::string narrow;for(auto c:name)narrow+=c<128?char(c):'_';snprintf(text,sizeof(text),"%s+0x%llx",narrow.c_str(),offset);return text;
+}
+void probeSetup(State* s,const VkPhysicalDeviceMemoryProperties& memory){
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};qi.queryType=VK_QUERY_TYPE_TIMESTAMP;qi.queryCount=kProbeQueries;
+    for(uint32_t i=0;i<kProbePools;++i){VkQueryPool p{};if(FN(vkCreateQueryPool)(s->device,&qi,nullptr,&p)!=VK_SUCCESS)break;s->probePools.push_back(p);}
+    s->probeBusy.assign(s->probePools.size(),0);
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=VkDeviceSize(kProbePools)*kProbeReadbacks*16;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if(FN(vkCreateBuffer)(s->device,&bi,nullptr,&s->probeBuffer)==VK_SUCCESS){
+        VkMemoryRequirements r{};FN(vkGetBufferMemoryRequirements)(s->device,s->probeBuffer,&r);uint32_t index=UINT32_MAX;
+        const VkMemoryPropertyFlags want=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for(uint32_t j=0;j<memory.memoryTypeCount;++j)if((r.memoryTypeBits&(1u<<j))&&(memory.memoryTypes[j].propertyFlags&want)==want){index=j;break;}
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=index;void* mapped{};
+        if(index!=UINT32_MAX&&FN(vkAllocateMemory)(s->device,&ai,nullptr,&s->probeMemory)==VK_SUCCESS&&FN(vkBindBufferMemory)(s->device,s->probeBuffer,s->probeMemory,0)==VK_SUCCESS&&FN(vkMapMemory)(s->device,s->probeMemory,0,bi.size,0,&mapped)==VK_SUCCESS){
+            std::memset(mapped,0,size_t(bi.size));s->probeMapped=static_cast<const uint32_t*>(mapped);}
+    }
+    note("GPU_PROBE pools="+std::to_string(s->probePools.size())+" readback="+(s->probeMapped?"1":"0"));
+}
+void probeRelease(State* s,int pool){if(pool<0)return;std::lock_guard<std::mutex> l(s->probeMutex);if(size_t(pool)<s->probeBusy.size())s->probeBusy[size_t(pool)]=0;}
+void probeBegin(State* s,CommandState& c,VkCommandBuffer cb,const VkCommandBufferBeginInfo* i){
+    probeRelease(s,c.probePool);c.probePool=-1;c.probeOps.clear();c.probeInPass=false;c.probeOverflow=false;c.probeReadbacks=0;
+    if(s->probePools.empty()||!c.primary||(i->flags&VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))return;
+    // Compute-only queues only: graphics command buffers are left untouched.
+    const auto flags=c.family<s->queueFlags.size()?s->queueFlags[c.family]:0;if(!(flags&VK_QUEUE_COMPUTE_BIT)||(flags&VK_QUEUE_GRAPHICS_BIT))return;
+    if(c.family>=s->probeBits.size()||!s->probeBits[c.family])return;
+    {std::lock_guard<std::mutex> l(s->probeMutex);if(s->probeShutdown)return;
+     for(size_t k=0;k<s->probeBusy.size();++k)if(!s->probeBusy[k]){s->probeBusy[k]=1;c.probePool=int(k);break;}
+     if(c.probePool<0&&!s->probeExhaustedLogged){s->probeExhaustedLogged=true;note("GPU_PROBE pools exhausted");}}
+    if(c.probePool<0)return;
+    const auto pool=s->probePools[size_t(c.probePool)];FN(vkCmdResetQueryPool)(cb,pool,0,kProbeQueries);FN(vkCmdWriteTimestamp)(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,pool,0);
+}
+CommandState::ProbeOp* probeMark(State* s,CommandState& c,VkCommandBuffer cb,uint8_t kind,uint64_t object=0,uint32_t x=0,uint32_t y=0,uint32_t z=0,uint64_t bytes=0,bool stereo=false,bool sites=true){
+    if(c.probePool<0||c.probeInPass)return nullptr;
+    if(c.probeOps.size()+2>=kProbeQueries){c.probeOverflow=true;return nullptr;}
+    auto& op=c.probeOps.emplace_back();op.kind=kind;op.object=object;op.x=x;op.y=y;op.z=z;op.bytes=bytes;op.stereo=stereo;(void)sites;
+    FN(vkCmdWriteTimestamp)(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s->probePools[size_t(c.probePool)],uint32_t(c.probeOps.size()));
+    return &op;
+}
+uint64_t probeShader(State* s,VkPipeline p){std::shared_lock<std::shared_mutex> l(s->mutex);const auto it=s->computeProfile.find(p);return it==s->computeProfile.end()?reinterpret_cast<uint64_t>(p):it->second;}
+int probeReadIndirect(State* s,CommandState& c,VkCommandBuffer cb,VkBuffer buffer,VkDeviceSize offset){
+    // Disabled: the readback barriers and copy changed the GPU timing being measured.
+    if(c.probePool>=0||c.probePool<0)return -1;
+    {std::lock_guard<std::mutex> l(s->probeMutex);if(!s->probeIndirect.count(buffer))return -1;}
+    const auto slot=c.probeReadbacks++;const VkDeviceSize dst=(VkDeviceSize(c.probePool)*kProbeReadbacks+slot)*16;
+    VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};before.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;before.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+    FN(vkCmdPipelineBarrier)(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&before,0,nullptr,0,nullptr);
+    VkBufferCopy copy{offset,dst,12};FN(vkCmdCopyBuffer)(cb,buffer,s->probeBuffer,1,&copy);
+    VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};after.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;after.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+    FN(vkCmdPipelineBarrier)(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&after,0,nullptr,0,nullptr);
+    return int(slot);
+}
+// Pass-through hooks for transfer/sync commands the layer does not otherwise intercept.
+template<class T> T probeNext(State* s,const char* name){return reinterpret_cast<T>(s->resolver(s->device,name));}
+void probeAt(State* s,VkCommandBuffer cb,uint8_t kind,uint32_t count,uint64_t bytes){try{auto& c=localCommand(s,cb);if(c.probePool>=0)probeMark(s,c,cb,kind,0,count,0,0,bytes);}catch(...){}}
+VKAPI_ATTR void VKAPI_CALL probeCopyBuffer(VkCommandBuffer cb,VkBuffer a,VkBuffer b,uint32_t n,const VkBufferCopy* r){auto s=state(cb);uint64_t bytes{};for(uint32_t k=0;k<n;++k)bytes+=r[k].size;probeAt(s,cb,PK_CopyBuffer,n,bytes);FN(vkCmdCopyBuffer)(cb,a,b,n,r);}
+VKAPI_ATTR void VKAPI_CALL probeFill(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,VkDeviceSize size,uint32_t v){auto s=state(cb);probeAt(s,cb,PK_Fill,1,size==VK_WHOLE_SIZE?0:size);static const auto next=probeNext<PFN_vkCmdFillBuffer>(s,"vkCmdFillBuffer");next(cb,b,o,size,v);}
+VKAPI_ATTR void VKAPI_CALL probeUpdate(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,VkDeviceSize size,const void* data){auto s=state(cb);probeAt(s,cb,PK_UpdateBuffer,1,size);static const auto next=probeNext<PFN_vkCmdUpdateBuffer>(s,"vkCmdUpdateBuffer");next(cb,b,o,size,data);}
+VKAPI_ATTR void VKAPI_CALL probeDownload(VkCommandBuffer cb,VkImage image,VkImageLayout layout,VkBuffer b,uint32_t n,const VkBufferImageCopy* r){auto s=state(cb);probeAt(s,cb,PK_Download,n,0);static const auto next=probeNext<PFN_vkCmdCopyImageToBuffer>(s,"vkCmdCopyImageToBuffer");next(cb,image,layout,b,n,r);}
+VKAPI_ATTR void VKAPI_CALL probeWaitEvents(VkCommandBuffer cb,uint32_t n,const VkEvent* e,VkPipelineStageFlags src,VkPipelineStageFlags dst,uint32_t nm,const VkMemoryBarrier* m,uint32_t nb,const VkBufferMemoryBarrier* b,uint32_t ni,const VkImageMemoryBarrier* i){auto s=state(cb);probeAt(s,cb,PK_WaitEvents,n,0);static const auto next=probeNext<PFN_vkCmdWaitEvents>(s,"vkCmdWaitEvents");next(cb,n,e,src,dst,nm,m,nb,b,ni,i);}
 VKAPI_ATTR VkResult VKAPI_CALL beginCommand(VkCommandBuffer cb,const VkCommandBufferBeginInfo* i){try{auto s=state(cb);std::shared_lock<std::shared_mutex> lock(s->mutex);if(i->pInheritanceInfo&&i->pInheritanceInfo->renderPass)return VK_ERROR_FEATURE_NOT_PRESENT;auto& command=commandUnderLock(s,cb);argent::fg::observeBegin(cb,command.primary&&!(i->flags&VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)?command.family:UINT32_MAX);command.fgPassFinals.clear();command.fgPassWrites.clear();command.stereo=false;command.compute=VK_NULL_HANDLE;command.graphics=VK_NULL_HANDLE;command.graphicsInfo={};command.computeInfo={};for(auto& descriptor:command.descriptors)descriptor.set=VK_NULL_HANDLE;for(auto& descriptor:command.computeDescriptors)descriptor.set=VK_NULL_HANDLE;command.queryCopies=0;command.bindings.clear();command.pushes.clear();
     // We already resolved the command under the lock. Prime the recording
     // thread's cache here instead of reacquiring it at the first pipeline bind.
@@ -515,7 +693,11 @@ VKAPI_ATTR VkResult VKAPI_CALL beginCommand(VkCommandBuffer cb,const VkCommandBu
     const auto captureFlags=command.family<s->queueFlags.size()?s->queueFlags[command.family]:0;
     command.captureGraphicsQueue=(captureFlags&VK_QUEUE_GRAPHICS_BIT)!=0;
     command.waterEligible=command.primary&&!(i->flags&VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)&&(captureFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT));
+    command.dispatchTally.clear();
     const auto result=FN(vkBeginCommandBuffer)(cb,i);
+    command.serialDispatches=0;
+    command.serialCompute=result==VK_SUCCESS&&command.primary&&!(captureFlags&VK_QUEUE_GRAPHICS_BIT)&&(captureFlags&VK_QUEUE_COMPUTE_BIT)&&computeSerialEnabled();
+    if(result==VK_SUCCESS&&argent::gpuProbe())probeBegin(s,command,cb,i);
     if(result==VK_SUCCESS&&argent::perf::enabled()){
         const auto serial=argent::perf::frame.load(std::memory_order_relaxed);const auto mode=argent::perf::mode.load(std::memory_order_relaxed);
         if(!command.census&&argent::perf::sample(serial,mode))command.census=std::make_unique<argent::perf::CommandCensus>();
@@ -529,6 +711,7 @@ VKAPI_ATTR VkResult VKAPI_CALL beginCommand(VkCommandBuffer cb,const VkCommandBu
     return result;}catch(const std::exception& e){note(e.what());return VK_ERROR_INITIALIZATION_FAILED;}}
 VKAPI_ATTR VkResult VKAPI_CALL endCommand(VkCommandBuffer cb){try{auto s=state(cb);auto& c=localCommand(s,cb);
     if(!argent::cleanRelease&&c.gpu.recorded){c.gpuEnd=c.gpuPoints++;c.gpu.point(cb,c.gpuEnd);}
+    if(c.probePool>=0){c.probeInPass=false;FN(vkCmdWriteTimestamp)(cb,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s->probePools[size_t(c.probePool)],uint32_t(c.probeOps.size()+1));}
     const auto result=FN(vkEndCommandBuffer)(cb);
     if(!argent::cleanRelease&&c.census){if(result==VK_SUCCESS)s->census.finish(*c.census);else c.census->active=false;}
     if(result!=VK_SUCCESS){c.gpu.recorded=false;if(s->waterCapture)s->waterCapture->reset(cb);}return result;
@@ -593,9 +776,19 @@ VKAPI_ATTR void VKAPI_CALL bindSets(VkCommandBuffer cb,VkPipelineBindPoint point
     if(first>layoutCounts.size()||count>layoutCounts.size()-first)throw std::runtime_error("SFS descriptor set range mismatch");
     auto& descriptors=point==VK_PIPELINE_BIND_POINT_COMPUTE?local.computeDescriptors:local.descriptors;
     if(descriptors.size()<size_t(first)+count)descriptors.resize(size_t(first)+count);
-    uint32_t offset=0;for(uint32_t j=0;j<count;++j){auto set=sets[j];const auto n=layoutCounts[first+j];if(n>dynamicCount-offset)throw std::runtime_error("SFS dynamic descriptor offset mismatch");
-        {auto& cached=descriptors[first+j];cached.layout=layout;cached.set=set;cached.order=++local.descriptorOrder;cached.dynamic.clear();if(n)cached.dynamic.assign(dynamic+offset,dynamic+offset+n);}offset+=n;}
-    if(offset!=dynamicCount)throw std::runtime_error("SFS unexpected dynamic descriptor offsets");FN(vkCmdBindDescriptorSets)(cb,point,layout,first,count,sets,dynamicCount,dynamic);
+    // layoutCounts[j] is the game's own dynamic bindings for that set plus our
+    // one injected frame-parameter binding (see createLayout); splice our
+    // current ring slot in as the last dynamic offset of every set before
+    // issuing the real bind, so every draw reads this frame's uniforms.
+    // This is the single most frequently called hook in the engine, so both
+    // buffers below are reused across calls (see FrameParamBinding.h) rather
+    // than freshly allocated every time.
+    const auto frameSlotOffset=uint32_t(uint64_t(s->paramsSlot)*s->paramsSlotStride);
+    for(uint32_t j=0;j<count;++j){auto& cached=descriptors[first+j];cached.layout=layout;cached.set=sets[j];cached.order=++local.descriptorOrder;}
+    thread_local std::vector<uint32_t> augmented;
+    spliceFrameSlotOffset(&layoutCounts[first],count,dynamic,dynamicCount,frameSlotOffset,
+        [&](uint32_t j)->std::vector<uint32_t>&{return descriptors[first+j].dynamic;},augmented);
+    FN(vkCmdBindDescriptorSets)(cb,point,layout,first,count,sets,uint32_t(augmented.size()),augmented.data());
 COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL bindVertices(VkCommandBuffer cb,uint32_t first,uint32_t count,const VkBuffer* buffers,const VkDeviceSize* offsets){LOCAL_COMMAND_BEGIN
     if(!argent::cleanRelease&&local.census)local.census->add(argent::perf::Vertices);
@@ -666,6 +859,7 @@ COUNT_DRAW(drawIndirectCountAMD,vkCmdDrawIndirectCountAMD)
 COUNT_DRAW(drawIndexedIndirectCountAMD,vkCmdDrawIndexedIndirectCountAMD)
 #undef COUNT_DRAW
 VKAPI_ATTR void VKAPI_CALL beginPass(VkCommandBuffer cb,const VkRenderPassBeginInfo* i,VkSubpassContents contents){LOCAL_COMMAND_BEGIN
+    if(local.probePool>=0){probeMark(s,local,cb,PK_PassBegin,reinterpret_cast<uint64_t>(i->renderPass),i->renderArea.extent.width,i->renderArea.extent.height);local.probeInPass=true;}
     if(!argent::cleanRelease&&local.census)local.census->pass(reinterpret_cast<uint64_t>(i->renderPass),i->renderArea.extent.width,i->renderArea.extent.height);
     if(!argent::cleanRelease&&local.gpu.recorded)++local.gpuRegionsSeen;
     if(!argent::cleanRelease&&local.gpu.recorded&&local.gpuPassCount<local.gpuPasses.size()){auto& p=local.gpuPasses[local.gpuPassCount];p={};p.pass=reinterpret_cast<uint64_t>(i->renderPass);p.width=i->renderArea.extent.width;p.height=i->renderArea.extent.height;p.begin=local.gpuPoints++;local.gpu.point(cb,p.begin);local.gpuActivePass=int(local.gpuPassCount++);}
@@ -685,9 +879,15 @@ VKAPI_ATTR void VKAPI_CALL beginPass(VkCommandBuffer cb,const VkRenderPassBeginI
     handDepth::handSceneBeginRenderPass(cb,i);handDepth::handSceneBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,local.graphics);
     local.stereo=framebuffer.stereo;if(!argent::cleanRelease&&framebuffer.mixed)s->mixedPasses.fetch_add(1,std::memory_order_relaxed);
     if(s->waterCapture){auto shot=s->waterCapture->graphicsBegin(cb,*i,local.waterEligible&&local.captureGraphicsQueue,local.stereo);if(shot){std::shared_lock<std::shared_mutex> guard(s->mutex);const auto* bytes=reinterpret_cast<const unsigned char*>(&s->renderUniforms);shot->projection.assign(bytes,bytes+sizeof(s->renderUniforms));shot->frameSerial=s->renderPose.serial;}}
+    if(framebuffer.stereo&&GazeVrs::instance().ready()){
+        thread_local DescriptorCountCache<VkRenderPass,bool> vrsPasses;
+        const bool scene=vrsPasses.get(s->cacheId,s->passRetirement.load(std::memory_order_acquire),i->renderPass,[&]{
+            std::shared_lock<std::shared_mutex> lock(s->mutex);auto m=s->vrsSubpasses.find(i->renderPass);return m!=s->vrsSubpasses.end()&&m->second!=0;});
+        if(scene)GazeVrs::instance().bind(cb,i->renderArea);
+    }
     FN(vkCmdBeginRenderPass)(cb,&info,contents);replayBindings(s,cb,local);
 COMMAND_END}
-VKAPI_ATTR void VKAPI_CALL endPass(VkCommandBuffer cb){LOCAL_COMMAND_BEGIN const auto& vp=local.bindings.viewports;if(!vp.empty()&&vp[0].valid)handDepth::handSceneViewport(cb,vp[0].value);local.fgPassTargets.clear();handDepth::handSceneEndRenderPass(cb,argent::fg::onTargets.load()?&local.fgPassTargets:nullptr);FN(vkCmdEndRenderPass)(cb);if(!local.fgPassTargets.empty())argent::fg::observeTargets(cb,uint32_t(local.fgPassTargets.size()),local.fgPassTargets.data());if(!local.fgPassWrites.empty()){argent::fg::observeWrites(cb,uint32_t(local.fgPassWrites.size()),local.fgPassWrites.data());local.fgPassWrites.clear();}if(!local.fgPassFinals.empty()){argent::fg::observeBarriers(cb,uint32_t(local.fgPassFinals.size()),local.fgPassFinals.data());local.fgPassFinals.clear();}if(s->waterCapture)s->waterCapture->graphicsEnd(cb);local.stereo=false;if(!argent::cleanRelease&&local.gpuActivePass>=0){auto& p=local.gpuPasses[size_t(local.gpuActivePass)];p.end=local.gpuPoints++;local.gpu.point(cb,p.end);local.gpuActivePass=-1;}if(!argent::cleanRelease&&local.census)local.census->pass(0,0,0);COMMAND_END}
+VKAPI_ATTR void VKAPI_CALL endPass(VkCommandBuffer cb){LOCAL_COMMAND_BEGIN const auto& vp=local.bindings.viewports;if(!vp.empty()&&vp[0].valid)handDepth::handSceneViewport(cb,vp[0].value);local.fgPassTargets.clear();handDepth::handSceneEndRenderPass(cb,argent::fg::onTargets.load()?&local.fgPassTargets:nullptr);FN(vkCmdEndRenderPass)(cb);if(local.probePool>=0){local.probeInPass=false;probeMark(s,local,cb,PK_PassEnd,0,0,0,0,0,false,false);}if(!local.fgPassTargets.empty())argent::fg::observeTargets(cb,uint32_t(local.fgPassTargets.size()),local.fgPassTargets.data());if(!local.fgPassWrites.empty()){argent::fg::observeWrites(cb,uint32_t(local.fgPassWrites.size()),local.fgPassWrites.data());local.fgPassWrites.clear();}if(!local.fgPassFinals.empty()){argent::fg::observeBarriers(cb,uint32_t(local.fgPassFinals.size()),local.fgPassFinals.data());local.fgPassFinals.clear();}if(s->waterCapture)s->waterCapture->graphicsEnd(cb);local.stereo=false;if(!argent::cleanRelease&&local.gpuActivePass>=0){auto& p=local.gpuPasses[size_t(local.gpuActivePass)];p.end=local.gpuPoints++;local.gpu.point(cb,p.end);local.gpuActivePass=-1;}if(!argent::cleanRelease&&local.census)local.census->pass(0,0,0);COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL nextPass(VkCommandBuffer cb,VkSubpassContents contents){LOCAL_COMMAND_BEGIN if(!argent::cleanRelease&&local.census)++local.census->graphics.subpass;handDepth::handSceneNextSubpass(cb);FN(vkCmdNextSubpass)(cb,contents);if(s->waterCapture)s->waterCapture->graphicsNext(cb);replayBindings(s,cb,local);COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL lineWidth(VkCommandBuffer cb,float width){LOCAL_COMMAND_BEGIN
     local.bindings.line=width;FN(vkCmdSetLineWidth)(cb,width);
@@ -719,6 +919,9 @@ struct ComputeGpuScope {
 };
 VKAPI_ATTR void VKAPI_CALL dispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){LOCAL_COMMAND_BEGIN
     ComputeGpuScope gpuScope(local,cb,x,y,z,false);
+    computeSerialBarrier(s,cb,local);
+    if(argent::gpuProbe()){auto& tally=local.dispatchTally[local.compute];++tally[0];tally[2]+=uint64_t(x)*y*z;}
+    if(local.probePool>=0)probeMark(s,local,cb,PK_Dispatch,probeShader(s,local.compute),x,y,z,0,local.computeInfo.computeStereo);
     if(!argent::cleanRelease&&local.census)local.census->add(argent::perf::Dispatch,true);
     if(!local.compute)throw std::runtime_error("SFS dispatch without compute pipeline");
     uint32_t depth{};if(!dispatchDepth(z,local.computeInfo.computeStereo,65535,depth))throw std::runtime_error("Stereo dispatch exceeds limit");
@@ -729,6 +932,11 @@ VKAPI_ATTR void VKAPI_CALL dispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uin
 COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL dispatchIndirect(VkCommandBuffer cb,VkBuffer buffer,VkDeviceSize offset){LOCAL_COMMAND_BEGIN
     ComputeGpuScope gpuScope(local,cb,0,0,0,true);
+    computeSerialBarrier(s,cb,local);
+    if(argent::gpuProbe())++local.dispatchTally[local.compute][1];
+    if(isSerialPipeline(local.compute)){VkMemoryBarrier order{VK_STRUCTURE_TYPE_MEMORY_BARRIER};order.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;order.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        FN(vkCmdPipelineBarrier)(cb,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0,1,&order,0,nullptr,0,nullptr);serialBarriers.fetch_add(1,std::memory_order_relaxed);}
+    if(local.probePool>=0){const int slot=probeReadIndirect(s,local,cb,buffer,offset);if(auto* op=probeMark(s,local,cb,PK_Indirect,probeShader(s,local.compute),0,0,0,0,local.computeInfo.computeStereo))op->readback=slot;}
     if(!argent::cleanRelease&&local.census)local.census->add(argent::perf::DispatchIndirect,true);
     const auto pipeline=local.compute;const auto& info=local.computeInfo;
     if(!pipeline)throw std::runtime_error("SFS indirect dispatch without compute pipeline");
@@ -752,8 +960,9 @@ VkImageSubresourceRange range(State* s,VkImage image,VkImageSubresourceRange val
 VKAPI_ATTR void VKAPI_CALL barriers(VkCommandBuffer cb,VkPipelineStageFlags src,VkPipelineStageFlags dst,VkDependencyFlags deps,uint32_t nm,const VkMemoryBarrier* m,uint32_t nb,const VkBufferMemoryBarrier* b,uint32_t ni,const VkImageMemoryBarrier* i){
     // Buffer/global dependencies have no image layers or presentation layout
     // to translate. Avoid the shared metadata lock and command-map lookup.
-    if(!ni){try{HOOK_BUCKET("buffer-only") auto s=state(cb);timing.resolved();timing.acquired();FN(vkCmdPipelineBarrier)(cb,src,dst,deps,nm,m,nb,b,0,i);}catch(const std::exception& e){commandFailure(e.what());}return;}
+    if(!ni){try{HOOK_BUCKET("buffer-only") auto s=state(cb);timing.resolved();timing.acquired();if(argent::gpuProbe()){auto& c=localCommand(s,cb);if(c.probePool>=0)probeMark(s,c,cb,PK_Barrier,0,nm,nb,0,0,false,false);}FN(vkCmdPipelineBarrier)(cb,src,dst,deps,nm,m,nb,b,0,i);}catch(const std::exception& e){commandFailure(e.what());}return;}
     COMMAND_BEGIN
+    if(argent::gpuProbe()){auto& pc=commandUnderLock(s,cb);if(pc.probePool>=0)probeMark(s,pc,cb,PK_Barrier,0,nm,nb,ni,0,false,false);}
     auto& images=commandUnderLock(s,cb).imageBarriers;images.clear();if(ni)images.assign(i,i+ni);for(auto& image:images){image.subresourceRange=range(s,image.image,image.subresourceRange);
         if(s->sources&&s->sources->ownsImage(image.image)){
             if(image.oldLayout==VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)image.oldLayout=VK_IMAGE_LAYOUT_GENERAL;
@@ -762,24 +971,27 @@ VKAPI_ATTR void VKAPI_CALL barriers(VkCommandBuffer cb,VkPipelineStageFlags src,
     }argent::fg::observeBarriers(cb,ni,images.data());handDepth::handSceneImageBarriers(ni,images.data());FN(vkCmdPipelineBarrier)(cb,src,dst,deps,nm,m,nb,b,ni,images.data());
 COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL clearColor(VkCommandBuffer cb,VkImage image,VkImageLayout layout,const VkClearColorValue* value,uint32_t count,const VkImageSubresourceRange* ranges){COMMAND_BEGIN
+    if(argent::gpuProbe()){auto& pc=commandUnderLock(s,cb);if(pc.probePool>=0)probeMark(s,pc,cb,PK_Clear,0,count);}
     auto& copies=commandUnderLock(s,cb).clearRanges;copies.clear();if(count)copies.assign(ranges,ranges+count);for(auto& r:copies)r=range(s,image,r);FN(vkCmdClearColorImage)(cb,image,layout,value,count,copies.data());
 COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL clearDepth(VkCommandBuffer cb,VkImage image,VkImageLayout layout,const VkClearDepthStencilValue* value,uint32_t count,const VkImageSubresourceRange* ranges){COMMAND_BEGIN
+    if(argent::gpuProbe()){auto& pc=commandUnderLock(s,cb);if(pc.probePool>=0)probeMark(s,pc,cb,PK_Clear,0,count);}
     auto& copies=commandUnderLock(s,cb).clearRanges;copies.clear();if(count)copies.assign(ranges,ranges+count);for(auto& r:copies)r=range(s,image,r);FN(vkCmdClearDepthStencilImage)(cb,image,layout,value,count,copies.data());
 COMMAND_END}
 template<class T>std::vector<T> copyRegions(State* s,VkImage src,VkImage dst,uint32_t count,const T* regions){
     std::vector<T> result;for(uint32_t j=0;j<count;++j){auto region=regions[j];result.push_back(region);if(s->images.layers(dst)==2&&region.dstSubresource.baseArrayLayer==0&&region.dstSubresource.layerCount==1){region.dstSubresource.baseArrayLayer=1;if(s->images.layers(src)==2)region.srcSubresource.baseArrayLayer=1;result.push_back(region);}}return result;
 }
-VKAPI_ATTR void VKAPI_CALL copyImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t count,const VkImageCopy* regions){COMMAND_BEGIN auto r=copyRegions(s,src,dst,count,regions);FN(vkCmdCopyImage)(cb,src,sl,dst,dl,uint32_t(r.size()),r.data());COMMAND_END}
-VKAPI_ATTR void VKAPI_CALL blitImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t count,const VkImageBlit* regions,VkFilter filter){COMMAND_BEGIN auto r=copyRegions(s,src,dst,count,regions);FN(vkCmdBlitImage)(cb,src,sl,dst,dl,uint32_t(r.size()),r.data(),filter);COMMAND_END}
-VKAPI_ATTR void VKAPI_CALL resolveImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t count,const VkImageResolve* regions){COMMAND_BEGIN auto r=copyRegions(s,src,dst,count,regions);FN(vkCmdResolveImage)(cb,src,sl,dst,dl,uint32_t(r.size()),r.data());COMMAND_END}
+VKAPI_ATTR void VKAPI_CALL copyImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t count,const VkImageCopy* regions){COMMAND_BEGIN if(argent::gpuProbe()){auto& pc=commandUnderLock(s,cb);if(pc.probePool>=0)probeMark(s,pc,cb,PK_CopyImage,0,count);} auto r=copyRegions(s,src,dst,count,regions);FN(vkCmdCopyImage)(cb,src,sl,dst,dl,uint32_t(r.size()),r.data());COMMAND_END}
+VKAPI_ATTR void VKAPI_CALL blitImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t count,const VkImageBlit* regions,VkFilter filter){COMMAND_BEGIN if(argent::gpuProbe()){auto& pc=commandUnderLock(s,cb);if(pc.probePool>=0)probeMark(s,pc,cb,PK_Blit,0,count);} auto r=copyRegions(s,src,dst,count,regions);FN(vkCmdBlitImage)(cb,src,sl,dst,dl,uint32_t(r.size()),r.data(),filter);COMMAND_END}
+VKAPI_ATTR void VKAPI_CALL resolveImage(VkCommandBuffer cb,VkImage src,VkImageLayout sl,VkImage dst,VkImageLayout dl,uint32_t count,const VkImageResolve* regions){COMMAND_BEGIN if(argent::gpuProbe()){auto& pc=commandUnderLock(s,cb);if(pc.probePool>=0)probeMark(s,pc,cb,PK_Resolve,0,count);} auto r=copyRegions(s,src,dst,count,regions);FN(vkCmdResolveImage)(cb,src,sl,dst,dl,uint32_t(r.size()),r.data());COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL uploadImage(VkCommandBuffer cb,VkBuffer buffer,VkImage image,VkImageLayout layout,uint32_t count,const VkBufferImageCopy* regions){COMMAND_BEGIN
+    if(argent::gpuProbe()){auto& pc=commandUnderLock(s,cb);if(pc.probePool>=0)probeMark(s,pc,cb,PK_Upload,0,count);}
     std::vector<VkBufferImageCopy> copies;for(uint32_t j=0;j<count;++j){auto r=regions[j];copies.push_back(r);if(s->images.layers(image)==2&&r.imageSubresource.baseArrayLayer==0&&r.imageSubresource.layerCount==1){r.imageSubresource.baseArrayLayer=1;copies.push_back(r);}}FN(vkCmdCopyBufferToImage)(cb,buffer,image,layout,uint32_t(copies.size()),copies.data());
 COMMAND_END}
 }
 bool nativeProbeEnabled(){static const bool enabled=[] {char value[8]{};return GetEnvironmentVariableA("ARGENT_SFS_NATIVE_PROBE",value,8)==1&&value[0]=='1';}();return enabled;}
 void waterCaptureSubmitted(VkDevice d,VkQueue q,uint32_t n,const VkCommandBuffer* cb){try{auto s=state(d);if(s->waterCapture){s->waterCapture->submitted(q,n,cb);s->waterCapture->poll();}}catch(const std::exception& e){note(std::string("WATER_GPU_CAPTURE error: ")+e.what());}}
-bool initialize(VkDevice d,VkPhysicalDevice physical,PFN_vkGetDeviceProcAddr gdpa,const VkPhysicalDeviceMemoryProperties& memory,const Configuration& configuration){
+bool initialize(VkDevice d,VkPhysicalDevice physical,PFN_vkGetDeviceProcAddr gdpa,const VkPhysicalDeviceMemoryProperties& memory,const Configuration& configuration,VkDeviceSize uniformOffsetAlignment){
     if(!nativeProbeEnabled())return true;
     auto s=std::make_shared<State>();
     try{s->device=d;s->resolver=gdpa;s->configuration=configuration;s->dispatch.load(d,gdpa);
@@ -788,14 +1000,28 @@ bool initialize(VkDevice d,VkPhysicalDevice physical,PFN_vkGetDeviceProcAddr gdp
 
         s->queryResolver=std::make_unique<QueryResolvePipeline>();s->queryResolver->initialize(d,s->dispatch,memory);
         char timing[8]{};s->profileTiming=argent::perf::enabled()||(GetEnvironmentVariableA("ARGENT_SFS_PROFILE_TIMING",timing,8)==1&&timing[0]=='1');wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"ARGENT_SFS_PROFILE",path,32768);if(n&&n<32768)s->profile=path;
-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=sizeof(EyeUniforms);bi.usage=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;if(FN(vkCreateBuffer)(d,&bi,nullptr,&s->params)!=VK_SUCCESS)return false;
+        // One buffer holding kFrameParamSlots ring slots instead of one shared
+        // instance: each slot is the dynamic-offset target bindSets() selects
+        // for the current frame (see spliceFrameSlotOffset), so writing a new
+        // frame's uniforms never touches a slot still bound by in-flight work.
+        // Each slot must start at a multiple of the device's uniform-buffer
+        // dynamic-offset alignment, not just be contiguous.
+        const VkDeviceSize align=uniformOffsetAlignment?uniformOffsetAlignment:1;
+        const VkDeviceSize stride=((sizeof(EyeUniforms)+align-1)/align)*align;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=stride*kFrameParamSlots;bi.usage=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;if(FN(vkCreateBuffer)(d,&bi,nullptr,&s->params)!=VK_SUCCESS)return false;
         VkMemoryRequirements r{};FN(vkGetBufferMemoryRequirements)(d,s->params,&r);uint32_t index=UINT32_MAX;for(uint32_t j=0;j<memory.memoryTypeCount;++j)if((r.memoryTypeBits&(1u<<j))&&(memory.memoryTypes[j].propertyFlags&(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))==(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)){index=j;break;}
         if(index==UINT32_MAX)throw std::runtime_error("No coherent SFS parameter memory");VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=r.size;ai.memoryTypeIndex=index;if(FN(vkAllocateMemory)(d,&ai,nullptr,&s->paramsMemory)!=VK_SUCCESS)throw std::runtime_error("SFS parameter allocation failed");if(FN(vkBindBufferMemory)(d,s->params,s->paramsMemory,0)!=VK_SUCCESS)throw std::runtime_error("SFS parameter bind failed");
-        void* mapped{};if(FN(vkMapMemory)(d,s->paramsMemory,0,sizeof(EyeUniforms),0,&mapped)!=VK_SUCCESS)throw std::runtime_error("SFS parameter map failed");EyeUniforms initial{{identity(),identity()},{}};std::memcpy(mapped,&initial,sizeof(initial));FN(vkUnmapMemory)(d,s->paramsMemory);
+        // Mapped for the device's lifetime: coherent memory needs no further
+        // map/unmap pair per frame, only the memcpy itself (see beginFrame).
+        void* mapped{};if(FN(vkMapMemory)(d,s->paramsMemory,0,bi.size,0,&mapped)!=VK_SUCCESS)throw std::runtime_error("SFS parameter map failed");
+        EyeUniforms initial{{identity(),identity()},{}};for(uint32_t slot=0;slot<kFrameParamSlots;++slot)std::memcpy(static_cast<char*>(mapped)+slot*stride,&initial,sizeof(initial));
+        s->paramsMapped=mapped;s->paramsSlotStride=stride;s->paramsSlot=0;
+        if(argent::gpuProbe())probeSetup(s.get(),memory);
+        if(vrEnabled())DlssSharpen::instance().init(d,gdpa,memory,[](const std::string& m){note(m);});
         {std::lock_guard<std::mutex> lock(devicesMutex);devices[dispatchKey(d)]=s;deviceGeneration.fetch_add(1,std::memory_order_release);}note(vrEnabled()?"native SFS experimental OpenXR producer initialized":"native multiview probe initialized; fixed identity projection; NOT VR");return true;
-    }catch(const std::exception& e){note(e.what());if(s->params)FN(vkDestroyBuffer)(d,s->params,nullptr);if(s->paramsMemory)FN(vkFreeMemory)(d,s->paramsMemory,nullptr);return false;}
+    }catch(const std::exception& e){note(e.what());if(s->paramsMapped)FN(vkUnmapMemory)(d,s->paramsMemory);if(s->params)FN(vkDestroyBuffer)(d,s->params,nullptr);if(s->paramsMemory)FN(vkFreeMemory)(d,s->paramsMemory,nullptr);return false;}
 }
-void shutdown(VkDevice d){if(!nativeProbeEnabled())return;std::shared_ptr<State> s;try{s=state(d)->shared_from_this();}catch(const std::exception&){return;}std::unique_lock<std::shared_mutex> lock(s->mutex);if(FN(vkDeviceWaitIdle)(d)!=VK_SUCCESS)commandFailure("SFS shutdown retirement failed");if(s->waterCapture){s->waterCapture->poll(false);s->waterCapture->shutdown();}for(auto& c:s->commands)c.second.gpu.shutdownAfterCompletion();handDepth::handSceneDeviceDestroyed();s->commandRetirement.fetch_add(1,std::memory_order_release);s->commands.clear();s->queryResolver.reset();if(s->sources)s->sources->clearAfterDeviceIdle();for(auto& entry:s->eyeViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->eyeViews.clear();for(auto& entry:s->fgSampleViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->fgSampleViews.clear();for(auto& module:s->compiled)FN(vkDestroyShaderModule)(d,module.second,nullptr);FN(vkDestroyBuffer)(d,s->params,nullptr);FN(vkFreeMemory)(d,s->paramsMemory,nullptr);std::lock_guard<std::mutex> devicesLock(devicesMutex);for(auto it=devices.begin();it!=devices.end();)if(it->second==s)it=devices.erase(it);else ++it;deviceGeneration.fetch_add(1,std::memory_order_release);}
+void shutdown(VkDevice d){if(!nativeProbeEnabled())return;std::shared_ptr<State> s;try{s=state(d)->shared_from_this();}catch(const std::exception&){return;}std::unique_lock<std::shared_mutex> lock(s->mutex);if(FN(vkDeviceWaitIdle)(d)!=VK_SUCCESS)commandFailure("SFS shutdown retirement failed");GazeVrs::instance().shutdown();if(s->waterCapture){s->waterCapture->poll(false);s->waterCapture->shutdown();}for(auto& c:s->commands)c.second.gpu.shutdownAfterCompletion();{std::lock_guard<std::mutex> pl(s->probeMutex);s->probeShutdown=true;for(auto p:s->probePools)FN(vkDestroyQueryPool)(d,p,nullptr);s->probePools.clear();if(s->probeMapped)FN(vkUnmapMemory)(d,s->probeMemory);s->probeMapped=nullptr;if(s->probeBuffer)FN(vkDestroyBuffer)(d,s->probeBuffer,nullptr);if(s->probeMemory)FN(vkFreeMemory)(d,s->probeMemory,nullptr);s->probeBuffer=VK_NULL_HANDLE;s->probeMemory=VK_NULL_HANDLE;}handDepth::handSceneDeviceDestroyed();s->commandRetirement.fetch_add(1,std::memory_order_release);s->commands.clear();s->queryResolver.reset();if(s->sources)s->sources->clearAfterDeviceIdle();for(auto& entry:s->eyeViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->eyeViews.clear();for(auto& entry:s->fgSampleViews)for(auto eye:entry.second)if(eye)FN(vkDestroyImageView)(d,eye,nullptr);s->fgSampleViews.clear();for(auto& module:s->compiled)FN(vkDestroyShaderModule)(d,module.second,nullptr);if(s->paramsMapped)FN(vkUnmapMemory)(d,s->paramsMemory);FN(vkDestroyBuffer)(d,s->params,nullptr);FN(vkFreeMemory)(d,s->paramsMemory,nullptr);std::lock_guard<std::mutex> devicesLock(devicesMutex);for(auto it=devices.begin();it!=devices.end();)if(it->second==s)it=devices.erase(it);else ++it;deviceGeneration.fetch_add(1,std::memory_order_release);}
 bool vrEnabled(){static const bool enabled=[] {char value[8]{};return GetEnvironmentVariableA("ARGENT_SFS_NATIVE_VR",value,8)==1&&value[0]=='1';}();return nativeProbeEnabled()&&enabled;}
 FramePose submissionPose(VkDevice d){auto s=state(d);std::shared_lock<std::shared_mutex> lock(s->mutex);return s->frameValid?s->renderPose:FramePose{};}
 bool dlssEyeResources(VkCommandBuffer command,const std::array<const dlss::Resource*,30>& input,std::array<dlss::EyeParameters,2>& output,FramePose& pose){
@@ -859,8 +1085,86 @@ void prepare(VkDevice d,const FramePose& pose,const EyeUniforms& uniforms){
 }
 void copyCompleted(VkDevice d){if(!vrEnabled())return;auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->completed=true;}
 void configurePerformanceGpu(VkDevice d,float period,uint32_t count,const VkQueueFamilyProperties* families){
- auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->queueFlags.clear();for(uint32_t i=0;i<count;++i)s->queueFlags.push_back(families[i].queueFlags);if(!argent::perf::enabled())return;s->timestampPeriod=period;s->timestampBits.clear();
+ auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->queueFlags.clear();for(uint32_t i=0;i<count;++i)s->queueFlags.push_back(families[i].queueFlags);
+ {std::lock_guard<std::mutex> l(s->probeMutex);s->probePeriod=period;s->probeBits.clear();for(uint32_t i=0;i<count;++i)s->probeBits.push_back(families[i].timestampValidBits);}
+ if(!argent::perf::enabled())return;s->timestampPeriod=period;s->timestampBits.clear();
  for(uint32_t i=0;i<count;++i){s->timestampBits.push_back(families[i].timestampValidBits);note("PERF_GPU_SUPPORT family="+std::to_string(i)+" validBits="+std::to_string(families[i].timestampValidBits)+" periodNs="+std::to_string(period));}
+}
+// "shader:direct/indirect/groups," per compute pipeline across the batch, busiest first.
+std::string dispatchCensus(VkDevice d,uint32_t count,const VkCommandBuffer* commands){
+ try{auto s=state(d);std::shared_lock<std::shared_mutex> lock(s->mutex);
+  std::unordered_map<uint64_t,std::array<uint64_t,3>> total;std::unordered_set<uint64_t> stereo;uint64_t dispatches{};
+  for(uint32_t i=0;i<count;++i){const auto it=s->commands.find(commands[i]);if(it==s->commands.end())continue;
+   for(const auto& [pipeline,tally]:it->second.dispatchTally){const auto p=s->computeProfile.find(pipeline);const uint64_t key=p==s->computeProfile.end()?reinterpret_cast<uint64_t>(pipeline):p->second;
+    const auto st=s->computeStereo.find(pipeline);if(st!=s->computeStereo.end()&&st->second)stereo.insert(key);
+    auto& t=total[key];for(int k=0;k<3;++k)t[k]+=tally[k];dispatches+=tally[0]+tally[1];}}
+  std::vector<std::pair<uint64_t,std::array<uint64_t,3>>> list(total.begin(),total.end());
+  std::sort(list.begin(),list.end(),[](const auto& a,const auto& b){return a.second[0]+a.second[1]>b.second[0]+b.second[1];});
+  std::string text="n="+std::to_string(dispatches)+" pipes="+std::to_string(list.size());
+  for(size_t i=0;i<list.size()&&i<24;++i){const auto& [key,t]=list[i];text+=" "+shaderKey(key).substr(0,12)+":"+std::to_string(t[0])+"/"+std::to_string(t[1])+"/"+std::to_string(t[2])+(stereo.count(key)?"S":"");}
+  return text;
+ }catch(...){return "census-failed";}
+}
+// Takes ownership of the probe pools of the submitted command buffers. The
+// returned reader must be called exactly once after the batch has completed
+// (or with force=false, threshold=1e9 to just release the pools).
+std::function<std::string(bool,double)> probeSubmit(VkDevice d,uint32_t count,const VkCommandBuffer* commands){
+ try{auto s=state(d);struct Ticket{int pool{};uint32_t family{};std::vector<CommandState::ProbeOp> ops;bool overflow{};};std::vector<Ticket> tickets;
+  {std::shared_lock<std::shared_mutex> lock(s->mutex);
+   for(uint32_t i=0;i<count;++i){const auto it=s->commands.find(commands[i]);if(it==s->commands.end())continue;auto& c=it->second;if(c.probePool<0)continue;
+    tickets.push_back({c.probePool,c.family,std::move(c.probeOps),c.probeOverflow});c.probeOps.clear();c.probePool=-1;}}
+  if(tickets.empty())return {};
+  auto shared=s->shared_from_this();
+  return [shared,tickets=std::move(tickets)](bool force,double threshold)->std::string{
+   State* s=shared.get();std::lock_guard<std::mutex> l(s->probeMutex);
+   std::string text;
+   if(!s->probeShutdown)try{
+    struct Row{double ms;size_t t,i;};std::vector<Row> rows;double lead{},total{};bool complete=true;
+    uint64_t base{};bool haveBase{};uint64_t first=UINT64_MAX,last{};
+    std::vector<std::vector<uint64_t>> ticks(tickets.size());
+    for(size_t t=0;t<tickets.size();++t){const auto& k=tickets[t];const uint32_t n=uint32_t(k.ops.size())+2;
+     struct Value{uint64_t tick,available;};std::vector<Value> values(n);
+     if(FN(vkGetQueryPoolResults)(s->device,s->probePools[size_t(k.pool)],0,n,n*sizeof(Value),values.data(),sizeof(Value),VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WITH_AVAILABILITY_BIT)!=VK_SUCCESS){complete=false;continue;}
+     bool ok=true;for(const auto& v:values)if(!v.available)ok=false;if(!ok){complete=false;continue;}
+     const uint32_t bits=k.family<s->probeBits.size()?s->probeBits[k.family]:64;const uint64_t mask=bits>=64?UINT64_MAX:((uint64_t{1}<<bits)-1);
+     if(!haveBase){base=values[0].tick;haveBase=true;}
+     auto& tk=ticks[t];for(const auto& v:values)tk.push_back((v.tick-base)&mask);
+     first=(std::min)(first,tk.front());last=(std::max)(last,tk.back());
+     const double scale=double(s->probePeriod)/1e6;lead+=double((tk[1]-tk[0])&mask)*scale;
+     for(size_t i=0;i<k.ops.size();++i){const double ms=double((tk[i+2]-tk[i+1])&mask)*scale;rows.push_back({ms,t,i});total+=ms;}
+    }
+    const double exec=haveBase?double(last-first)*double(s->probePeriod)/1e6:-1.;
+    if(force||exec>=threshold){
+     char head[160]{};size_t ops{};bool overflow{};for(const auto& k:tickets){ops+=k.ops.size();overflow|=k.overflow;}
+     snprintf(head,sizeof(head),"exec=%.2f cbs=%zu ops=%zu lead=%.2f ovf=%d complete=%d",exec,tickets.size(),ops,lead,overflow?1:0,complete?1:0);text=head;
+     std::sort(rows.begin(),rows.end(),[](const Row& a,const Row& b){return a.ms>b.ms;});
+     text+=" top=[";
+     for(size_t r=0;r<rows.size()&&r<10;++r){const auto& row=rows[r];const auto& k=tickets[row.t];const auto& op=k.ops[row.i];char item[200]{};
+      std::string what;
+      if(op.kind==PK_Dispatch||op.kind==PK_Indirect)what=shaderKey(op.object).substr(0,12);
+      else if(op.kind==PK_PassBegin){char p[48]{};snprintf(p,sizeof(p),"rp%llx",static_cast<unsigned long long>(op.object&0xffffff));what=p;}
+      std::string size;
+      if(op.kind==PK_Indirect&&op.readback>=0&&s->probeMapped){const auto* a=s->probeMapped+(size_t(k.pool)*kProbeReadbacks+size_t(op.readback))*4;char z[48]{};snprintf(z,sizeof(z),"args=%u,%u,%u",a[0],a[1],a[2]);size=z;}
+      else if(op.kind==PK_Indirect)size="args=?";
+      else if(op.kind==PK_Dispatch||op.kind==PK_PassBegin){char z[48]{};snprintf(z,sizeof(z),"%u,%u,%u",op.x,op.y,op.z);size=z;}
+      else if(op.bytes){char z[48]{};snprintf(z,sizeof(z),"n=%u bytes=%llu",op.x,static_cast<unsigned long long>(op.bytes));size=z;}
+      snprintf(item,sizeof(item),"%s%zu.%zu:%s:%s:%s%s:%.3f@%s,%s,%s",r?" ":"",row.t,row.i,probeKindName(op.kind),what.c_str(),size.c_str(),op.stereo?":S":"",row.ms,
+       probeSiteName(op.site[0]).c_str(),probeSiteName(op.site[1]).c_str(),probeSiteName(op.site[2]).c_str());text+=item;}
+     text+="]";
+     // Totals by kind and by compute shader.
+     std::map<uint8_t,std::pair<uint32_t,double>> kinds;std::unordered_map<uint64_t,std::pair<uint32_t,double>> shaders;
+     for(const auto& row:rows){const auto& op=tickets[row.t].ops[row.i];auto& kk=kinds[op.kind];++kk.first;kk.second+=row.ms;
+      if(op.kind==PK_Dispatch||op.kind==PK_Indirect){auto& sh=shaders[op.object];++sh.first;sh.second+=row.ms;}}
+     text+=" kinds=[";bool firstKind=true;for(const auto& [kind,v]:kinds){char item[64]{};snprintf(item,sizeof(item),"%s%s:%u:%.2f",firstKind?"":" ",probeKindName(kind),v.first,v.second);text+=item;firstKind=false;}text+="]";
+     std::vector<std::pair<uint64_t,std::pair<uint32_t,double>>> list(shaders.begin(),shaders.end());
+     std::sort(list.begin(),list.end(),[](const auto& a,const auto& b){return a.second.second>b.second.second;});
+     text+=" shaders=[";for(size_t i=0;i<list.size()&&i<8;++i){char item[64]{};snprintf(item,sizeof(item),"%s%s:%u:%.2f",i?" ":"",shaderKey(list[i].first).substr(0,12).c_str(),list[i].second.first,list[i].second.second);text+=item;}text+="]";
+    }
+   }catch(...){text="probe-read-failed";}
+   for(const auto& k:tickets)if(size_t(k.pool)<s->probeBusy.size())s->probeBusy[size_t(k.pool)]=0;
+   return text;
+  };
+ }catch(...){return {};}
 }
 void performanceSubmitted(VkDevice d,VkQueue queue,uint32_t count,const VkCommandBuffer* commands){
  if(!argent::perf::enabled())return;auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);
@@ -882,26 +1186,24 @@ void performanceReadCompleted(State* s){
 VkResult beginFrame(VkDevice d,VkSwapchainKHR chain,uint32_t imageIndex){
     if(!vrEnabled())return VK_SUCCESS;auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);
     if(s->pending&&s->completed){
-    // The prototype shares a uniform buffer across recorded command buffers.
-    // Retire all previous readers before writing; a frame ring can replace this
-    // conservative wait once multiple queued game frames have explicit ownership.
+    // Advance to the next ring slot and write this frame's uniforms there
+    // instead of waiting for every prior reader of a single shared instance:
+    // bindSets() has already pointed every draw at whichever slot is current
+    // at bind time (see spliceFrameSlotOffset), so by construction nothing
+    // yet to be recorded can read a stale slot. What's already recorded and
+    // in flight keeps reading whatever slot it was bound to; kFrameParamSlots
+    // exists so that slot is not this one again before the GPU is done with it.
     const auto clockNow=[] {return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());};
-    const auto retireStart=s->profileTiming?clockNow():0;
-    const auto retired=FN(vkDeviceWaitIdle)(d);
-    if(retired!=VK_SUCCESS){note("SFS frame parameter retirement failed result="+std::to_string(retired));return retired;}
     const auto uploadStart=s->profileTiming?clockNow():0;
     if(argent::perf::enabled()){
         const auto diagnosticStart=clockNow();performanceReadCompleted(s);argent::perf::nextFrame(s->pendingPose.serial,s->pendingPose.quadView);
         const auto diagnosticMs=double(clockNow()-diagnosticStart)/1000000.;
         if(diagnosticMs>=0.2)note("PERF_READBACK_CPU serial="+std::to_string(s->pendingPose.serial)+" ms="+std::to_string(diagnosticMs));
     }
-    void* mapped{};const auto mapResult=FN(vkMapMemory)(d,s->paramsMemory,0,sizeof(EyeUniforms),0,&mapped);
-    if(mapResult!=VK_SUCCESS){note("SFS frame parameter map failed result="+std::to_string(mapResult));return mapResult;}
-    std::memcpy(mapped,&s->pendingUniforms,sizeof(EyeUniforms));FN(vkUnmapMemory)(d,s->paramsMemory);
+    s->paramsSlot=(s->paramsSlot+1)%kFrameParamSlots;
+    std::memcpy(static_cast<char*>(s->paramsMapped)+uint64_t(s->paramsSlot)*s->paramsSlotStride,&s->pendingUniforms,sizeof(EyeUniforms));
     if(s->profileTiming){
-        const auto retire=uploadStart-retireStart;
-        s->retireNs+=retire;s->uploadNs+=clockNow()-uploadStart;
-        if(retire>s->maxRetireNs)s->maxRetireNs=retire;
+        s->uploadNs+=clockNow()-uploadStart;
         if(++s->profiledFrames==120){
             const auto indirectMono=s->indirectMono.exchange(0,std::memory_order_relaxed),indirectStereo=s->indirectStereo.exchange(0,std::memory_order_relaxed),mixed=s->mixedPasses.exchange(0,std::memory_order_relaxed);
             note("[SFS-PATHS] frames=120 indirectShared="+std::to_string(indirectMono)+" indirectStereo="+std::to_string(indirectStereo)+" mixedMonoPasses="+std::to_string(mixed));
@@ -918,13 +1220,12 @@ VkResult beginFrame(VkDevice d,VkSwapchainKHR chain,uint32_t imageIndex){
                 +" sampledLookupLockMeanUs="+std::to_string(double(wait)/double(samples)/1000.0)
                 +" sampledHookBodyMeanUs="+std::to_string(double(body)/double(samples)/1000.0)
                 +" estimatedAggregateHookMsPerFrame="+std::to_string(double(wait+body)*64.0/120000000.0));
-            note("parameter timing frames=120 deviceIdleMeanMs="+std::to_string(double(s->retireNs)/120000000.0)
-                +" deviceIdleMaxMs="+std::to_string(double(s->maxRetireNs)/1000000.0)
+            note("parameter timing frames=120 ringSlots="+std::to_string(kFrameParamSlots)
                 +" uploadMeanMs="+std::to_string(double(s->uploadNs)/120000000.0));
-            s->profiledFrames=s->retireNs=s->uploadNs=s->maxRetireNs=0;
+            s->profiledFrames=s->uploadNs=0;
         }
     }
-    handDepth::handSceneBeginFrame();s->renderPose=s->pendingPose;s->frameValid=true;s->pending=false;s->completed=false;
+    handDepth::handSceneBeginFrame();s->renderPose=s->pendingPose;GazeVrs::instance().menu(s->renderPose.quadView);s->frameValid=true;s->pending=false;s->completed=false;
     s->renderUniforms=s->pendingUniforms;
     if(s->renderPose.stereoDiagnostic&&argent::extendedLogging())note("SYNC_STEREO_UPLOAD serial="+std::to_string(s->renderPose.serial)+" sync="+std::to_string(s->renderPose.diagnosticSync)+stereoDiagnostic(s->renderUniforms));
     }
@@ -1002,6 +1303,11 @@ void reportGpuCheckpoints(VkDevice d,VkQueue queue) noexcept {
    note("GPU_CHECKPOINT queue="+std::to_string(reinterpret_cast<uintptr_t>(queue))+" stage="+std::to_string(row.stage)+" marker="+std::to_string(id)+" "+(label==s->markerLabels.end()?"unknown":label->second));}
  }catch(const std::exception& error){note(std::string("GPU_CHECKPOINT_FAILED ")+error.what());}
 }
+void dlssSharpen(VkCommandBuffer cb,const std::array<dlss::EyeParameters,2>& eyes){
+ auto& cas=DlssSharpen::instance();if(cas.strength()<=0)return;
+ for(int e=0;e<2;++e)cas.record(cb,eyes[e].resources[1],e);
+ restoreComputeBindings(cb);
+}
 void restoreComputeBindings(VkCommandBuffer cb){
  auto s=state(cb);auto& command=localCommand(s,cb);
  if(command.compute)FN(vkCmdBindPipeline)(cb,VK_PIPELINE_BIND_POINT_COMPUTE,command.compute);
@@ -1020,7 +1326,12 @@ bool sourceRingActive(VkDevice d){if(!nativeProbeEnabled())return false;try{retu
 bool sourceSwapchain(VkDevice d,VkSwapchainKHR chain){return sourceRingActive(d)&&state(d)->sources->owns(chain);}
 VkResult createSourceSwapchain(VkDevice d,const VkSwapchainCreateInfoKHR& info,VkSwapchainKHR* output){return state(d)->sources->create(info,output);}
 VkResult sourceImages(VkDevice d,VkSwapchainKHR chain,uint32_t* count,VkImage* images){return state(d)->sources->enumerate(chain,count,images);}
-VkResult acquireSource(VkDevice d,VkSwapchainKHR chain,uint64_t timeout,VkSemaphore sem,VkFence fence,uint32_t* index){return state(d)->sources->acquire(chain,timeout,sem,fence,index);}
+void setSourceSignalQueue(VkDevice d,VkQueue q){if(!sourceRingActive(d))return;state(d)->sources->setSignalQueue(q);note(std::string("SOURCE_SIGNAL_QUEUE private=")+(q?"1":"0"));}
+VkResult acquireSource(VkDevice d,VkSwapchainKHR chain,uint64_t timeout,VkSemaphore sem,VkFence fence,uint32_t* index){
+    auto& ring=*state(d)->sources;const auto r=ring.acquire(chain,timeout,sem,fence,index);
+    static std::atomic<uint64_t> calls{};const auto n=++calls;
+    if(n==1||n%900==0)note("SOURCE_SIGNAL fast="+std::to_string(ring.fastSignals.load())+" ordered="+std::to_string(ring.orderedSignals.load())+" particleSerialBarriers="+std::to_string(serialBarriers.load()));
+    return r;}
 VkResult presentSource(VkDevice d,VkQueue queue,const VkPresentInfoKHR& info,bool consumed){return state(d)->sources->present(queue,info,consumed);}
 void destroySourceSwapchain(VkDevice d,VkSwapchainKHR chain){if(state(d)->sources->destroy(chain)!=VK_SUCCESS)commandFailure("SFS source destruction retirement failed");}
 VkImageLayout sourceLayout(VkDevice d,VkImage image,VkImageLayout layout){
@@ -1057,6 +1368,7 @@ PFN_vkVoidFunction wrapProc(VkDevice d,const char* name,PFN_vkVoidFunction next)
     HOOK(vkCmdSetViewport,viewport);HOOK(vkCmdSetScissor,scissor);HOOK(vkCmdPushConstants,push);HOOK(vkCmdBeginRenderPass,beginPass);HOOK(vkCmdEndRenderPass,endPass);HOOK(vkCmdDispatch,dispatch);HOOK(vkCmdDispatchIndirect,dispatchIndirect);
     HOOK(vkCmdNextSubpass,nextPass);HOOK(vkCmdSetLineWidth,lineWidth);HOOK(vkCmdSetDepthBias,depthBias);HOOK(vkCmdSetBlendConstants,blendConstants);HOOK(vkCmdSetDepthBounds,depthBounds);
     HOOK(vkCmdSetStencilCompareMask,stencilCompare);HOOK(vkCmdSetStencilWriteMask,stencilWrite);HOOK(vkCmdSetStencilReference,stencilReference);
+    if(argent::gpuProbe()){HOOK(vkCmdCopyBuffer,probeCopyBuffer);HOOK(vkCmdFillBuffer,probeFill);HOOK(vkCmdUpdateBuffer,probeUpdate);HOOK(vkCmdCopyImageToBuffer,probeDownload);HOOK(vkCmdWaitEvents,probeWaitEvents);}
     HOOK(vkCmdPipelineBarrier,barriers);HOOK(vkCmdClearColorImage,clearColor);HOOK(vkCmdClearDepthStencilImage,clearDepth);
     HOOK(vkCmdCopyImage,copyImage);HOOK(vkCmdBlitImage,blitImage);HOOK(vkCmdResolveImage,resolveImage);HOOK(vkCmdCopyBufferToImage,uploadImage);
 #undef HOOK

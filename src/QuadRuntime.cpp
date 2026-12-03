@@ -1,3 +1,4 @@
+#include "FenceTrace.h"
 #include "PerformanceDiagnostics.h"
 #include "openxr/DiagnosticGpuTiming.h"
 #include "hud/EternalWeaponWheel.h"
@@ -37,6 +38,8 @@
 #include "hands/WeaponPoseCalibration.h"
 #include "openxr/DisplayFormat.h"
 #include "openxr/ControllerInput.h"
+#include "GazeShared.h"
+#include "sfs/GazeVrs.h"
 #include "openxr/GameplayMapping.h"
 #include "openxr/WeaponConfig.h"
 #include "openxr/HandSmoothing.h"
@@ -52,6 +55,8 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <condition_variable>
+#include <thread>
 #include <cstring>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -61,14 +66,37 @@ std::filesystem::path runtimePath(){
     HMODULE module{};GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,reinterpret_cast<LPCWSTR>(&runtimePath),&module);
     wchar_t path[32768]{};GetModuleFileNameW(module,path,32768);return std::filesystem::path(path).parent_path();
 }
+// Log lines are queued and written by one background thread. The old path
+// formatted, wrote and flushed each line on the calling thread under a global
+// lock, which put file I/O (and antivirus scans of the log) on the game's
+// render and job threads. The writer flushes every 200 ms; logFlush() writes
+// synchronously before a deliberate crash so the last lines still land.
+namespace {
+struct LogQueue {
+    std::mutex mutex;std::condition_variable wake;std::vector<std::string> lines;bool started{};
+    std::mutex fileMutex;std::ofstream out;
+    const std::filesystem::path& file(){static const auto path=[] {wchar_t dest[32768]{};const auto n=GetEnvironmentVariableW(L"ARGENT_LOG",dest,32768);
+        return n&&n<32768?std::filesystem::path(dest):runtimePath()/L"logs/ArgentQuad.log";}();return path;}
+    void write(std::vector<std::string>& batch){
+        if(batch.empty())return;std::lock_guard<std::mutex> guard(fileMutex);
+        if(!out.is_open()||!out){out.close();out.clear();std::error_code ignored;std::filesystem::create_directories(file().parent_path(),ignored);out.open(file(),std::ios::app);}
+        for(const auto& line:batch)out<<line<<'\n';out.flush();batch.clear();
+    }
+    void drain(){std::vector<std::string> batch;{std::lock_guard<std::mutex> guard(mutex);batch.swap(lines);}write(batch);}
+    void run(){
+        std::vector<std::string> batch;
+        for(;;){{std::unique_lock<std::mutex> guard(mutex);wake.wait_for(guard,std::chrono::milliseconds(200),[&]{return lines.size()>=256;});batch.swap(lines);}write(batch);}
+    }
+};
+LogQueue& logQueue(){static auto* queue=new LogQueue();return *queue;}
+}
+void logFlush(){try{logQueue().drain();}catch(...){}}
 void log(const std::string& message){
-    static std::mutex mutex;std::lock_guard<std::mutex> guard(mutex);
-    static const auto file=[] {wchar_t dest[32768]{};const auto n=GetEnvironmentVariableW(L"ARGENT_LOG",dest,32768);
-        return n&&n<32768?std::filesystem::path(dest):runtimePath()/L"logs/ArgentQuad.log";}();
-    static std::ofstream out;
-    if(!out.is_open()||!out){out.close();out.clear();std::error_code ignored;std::filesystem::create_directories(file.parent_path(),ignored);out.open(file,std::ios::app);}
-    // Keep the handle open, but retain per-line flushing for crash diagnostics.
-    out<<GetTickCount64()<<" pid="<<GetCurrentProcessId()<<" "<<message<<std::endl;
+    auto& q=logQueue();
+    std::string line=std::to_string(GetTickCount64())+" pid="+std::to_string(GetCurrentProcessId())+" "+message;
+    bool start{};
+    {std::lock_guard<std::mutex> guard(q.mutex);q.lines.push_back(std::move(line));if(!q.started){q.started=true;start=true;}if(q.lines.size()>=256)q.wake.notify_one();}
+    if(start){try{std::thread([&q]{q.run();}).detach();static const bool atExit=(std::atexit([]{logFlush();}),true);(void)atExit;}catch(...){q.drain();}}
 }
 namespace {
 std::recursive_mutex mutex;
@@ -77,6 +105,7 @@ XrInstance instance{};XrSystemId system{};XrSession session{};XrSpace space{},lo
 bool attempted{},running{},failed{},simulator{};VkDevice boundDevice{};Device device;
 bool enable2{};
 bool displayRefreshEnabled{};
+bool eyeGazeOffered{},eyeGazeEnabled{};
 float headsetRefreshHz{};
 VkPhysicalDevice runtimeSelectedPhysical{};
 kharvox::OpenXRRuntimeKind runtimeKind{};
@@ -158,7 +187,8 @@ void checkVk(VkResult r,const char* operation){if(r!=VK_SUCCESS)throw std::runti
 #include "FsrRuntime.inc"
 #include "HandsRuntime.inc"
 #include "PauseBindings.inc"
-void destroySwapchain(){releaseHands();fsr1.releaseAfterCompletion();if(swapchain){XR(xrDestroySwapchain)(swapchain);swapchain=XR_NULL_HANDLE;}images.clear();for(auto& eye:stereoEyes){if(eye.handle){XR(xrDestroySwapchain)(eye.handle);eye.handle=XR_NULL_HANDLE;}eye.images.clear();eye.initialized.clear();}}
+void flushDeferredStereoCopy();
+void destroySwapchain(){flushDeferredStereoCopy();releaseHands();fsr1.releaseAfterCompletion();if(swapchain){XR(xrDestroySwapchain)(swapchain);swapchain=XR_NULL_HANDLE;}images.clear();for(auto& eye:stereoEyes){if(eye.handle){XR(xrDestroySwapchain)(eye.handle);eye.handle=XR_NULL_HANDLE;}eye.images.clear();eye.initialized.clear();}}
 void createSwapchain(const Source& source,uint32_t layers=1,bool immersive=false){
     const bool upscale=immersive&&fsrRequested();
     const auto targetFormat=xrDisplayFormat(source.format,source.displaySrgb);
@@ -297,7 +327,7 @@ bool initializeXRImpl(){
         if(!loader)throw std::runtime_error("OpenXR loader unavailable");get=reinterpret_cast<PFN_xrGetInstanceProcAddr>(GetProcAddress(loader,"xrGetInstanceProcAddr"));if(!get)throw std::runtime_error("xrGetInstanceProcAddr unavailable");
         uint32_t count=0;check(XR(xrEnumerateInstanceExtensionProperties)(nullptr,0,&count,nullptr),"XR extensions");
         std::vector<XrExtensionProperties> props(count,{XR_TYPE_EXTENSION_PROPERTIES});check(XR(xrEnumerateInstanceExtensionProperties)(nullptr,count,&count,props.data()),"XR extensions");
-        bool vulkan=false,vulkan2=false;for(auto& p:props){if(!strcmp(p.extensionName,XR_KHR_VULKAN_ENABLE_EXTENSION_NAME))vulkan=true;if(!strcmp(p.extensionName,XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME))vulkan2=true;if(fg::requested()&&!strcmp(p.extensionName,XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME))displayRefreshEnabled=true;}
+        bool vulkan=false,vulkan2=false;for(auto& p:props){if(!strcmp(p.extensionName,XR_KHR_VULKAN_ENABLE_EXTENSION_NAME))vulkan=true;if(!strcmp(p.extensionName,XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME))vulkan2=true;if(fg::requested()&&!strcmp(p.extensionName,XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME))displayRefreshEnabled=true;if(!strcmp(p.extensionName,XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME))eyeGazeOffered=true;}
         runtimeKind=kharvox::classifyOpenXRRuntime(kharvox::activeOpenXRRuntimeManifest());
         auto path=kharvox::selectOpenXRVulkanPath(runtimeKind,false,vulkan,vulkan2);
         char forceSteamEnable1[8]{};
@@ -310,6 +340,7 @@ bool initializeXRImpl(){
         enable2=path==kharvox::OpenXRVulkanPath::VulkanEnable2RuntimeManaged;
         const char* extension=enable2?XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME:XR_KHR_VULKAN_ENABLE_EXTENSION_NAME;
         std::vector<const char*> extensions{extension};if(displayRefreshEnabled)extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+        const bool gazeWanted=eyeGazeOffered&&gaze::vrsRequested()&&gaze::gazeRequested();if(gazeWanted)extensions.push_back(XR_EXT_EYE_GAZE_INTERACTION_EXTENSION_NAME);
         log(std::string("XR_VULKAN_PATH ")+extension);
         XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
         strcpy_s(ci.applicationInfo.applicationName,"DOOM Eternal");
@@ -318,6 +349,9 @@ bool initializeXRImpl(){
         log(std::string("XR_APPLICATION_IDENTITY app=")+ci.applicationInfo.applicationName+" engine="+ci.applicationInfo.engineName);
         check(XR(xrCreateInstance)(&ci,&instance),"xrCreateInstance");
         XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};si.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;check(XR(xrGetSystem)(instance,&si,&system),"xrGetSystem");
+        if(gazeWanted){XrSystemEyeGazeInteractionPropertiesEXT gp{XR_TYPE_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT};XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};sp.next=&gp;
+            eyeGazeEnabled=XR_SUCCEEDED(XR(xrGetSystemProperties)(instance,system,&sp))&&gp.supportsEyeGazeInteraction==XR_TRUE;}
+        log(std::string("XR_EYE_GAZE offered=")+std::to_string(eyeGazeOffered)+" enabled="+std::to_string(eyeGazeEnabled));
         XrGraphicsRequirementsVulkanKHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};check(enable2?XR(xrGetVulkanGraphicsRequirements2KHR)(instance,system,&req):XR(xrGetVulkanGraphicsRequirementsKHR)(instance,system,&req),"XR graphics requirements");
         XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};check(XR(xrGetInstanceProperties)(instance,&ip),"XR properties");simulator=!strcmp(ip.runtimeName,"OpenXR Simulator Runtime");log(std::string("XR_INITIALIZED runtime=")+ip.runtimeName);return true;
     }catch(const std::exception& e){log(std::string("XR_DISABLED ")+e.what());failed=true;return false;}
@@ -432,7 +466,9 @@ void prepareSteamFrame(Device&,VkSwapchainKHR swapchain){
     }catch(const std::exception& e){log(std::string("[STEAM-XR-SPLIT] prepare failed: ")+e.what());}
 }
 bool presentQuadImpl(Device& d,VkQueue q,uint32_t family,uint32_t index,const Source& source,uint32_t imageIndex,const VkPresentInfoKHR& present){
-    std::unique_lock<std::recursive_mutex> guard(mutex);if(!instance||failed||imageIndex>=source.images.size())return false;
+    std::unique_lock<std::recursive_mutex> guard(mutex);
+    flushDeferredStereoCopy(); // The quad path reuses the stereo copy's command buffer and fence.
+    if(!instance||failed||imageIndex>=source.images.size())return false;
     bool consumed=false,begun=false,acquired=false,waited=false;XrTime time{};
     try{
         if(!session){
@@ -564,6 +600,7 @@ bool presentQuad(Device& d,VkQueue q,uint32_t family,uint32_t index,const Source
 }
 void shutdownXRImpl(VkDevice d){
     std::lock_guard<std::recursive_mutex> guard(mutex);if(boundDevice!=d)return;
+    flushDeferredStereoCopy();
     try{stopFramegenClock();}catch(const std::exception& e){log(std::string("STEREO_SHUTDOWN_END_FAILED ")+e.what());}
     controllerActions.destroy();
     VK(vkDeviceWaitIdle)(d);copyTiming.shutdownAfterCompletion();diagnosticCopyTiming.shutdownAfterCompletion();bridge.destroy(device);destroySwapchain();releasePauseBindings();if(localSpace)XR(xrDestroySpace)(localSpace);if(space)XR(xrDestroySpace)(space);if(session)XR(xrDestroySession)(session);

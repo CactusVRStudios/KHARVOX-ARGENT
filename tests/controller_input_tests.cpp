@@ -12,9 +12,10 @@ DWORD WINAPI absent(DWORD,XINPUT_STATE*){return ERROR_DEVICE_NOT_CONNECTED;}
 int main(){try{
  for(bool left:{false,true})for(bool full:{false,true}){
   HandsInput physical{};physical.click[0]=true;physical.lower[0]=true;physical.upper[1]=true;
-  physical.stick[0]={.25f,.5f};physical.stick[1]={-.75f,-1.f};physical.menu[0]=true;
+  physical.stick[0]={.25f,.5f};physical.stick[1]={-.75f,-1.f};physical.menu[0]=true;physical.flameBelch[0]=true;
   auto routed=physical;routeLeftHandButtons(routed,left,full);
   check(routed.click[left?1:0]&&!routed.click[left?0:1],"Stick click swap incorrect");
+  check(routed.flameBelch[left?1:0]&&!routed.flameBelch[left?0:1],"Flame Belch action swap incorrect");
   const int side=left&&full?1:0;
   check(routed.lower[side]&&routed.upper[1-side]&&routed.stick[side].x==.25f&&routed.stick[side].y==.5f,"Face/axis layout incorrect");
   check(routed.menu[0]&&!routed.menu[1],"Physical Pause moved");
@@ -25,11 +26,11 @@ int main(){try{
   poll();const int move=full?1:0,turn=1-move;tick+=10;physical.stick[move].y=1;
   check(poll().sThumbLY==32767,"Left layout movement stick missing");
   physical={};tick+=10;poll();physical.stick[turn].x=.8f;tick+=10;
-  check(poll().sThumbRX>0&&poll().sThumbLX==0,"Left layout turn stick missing");
+  check(poll().sThumbRX==0&&poll().sThumbLX==0,"Left layout turn stick must not turn");
   physical={};tick+=10;poll();physical.stick[turn].y=1;tick+=10;
   check(poll().wButtons&XINPUT_GAMEPAD_DPAD_RIGHT,"Left layout Crucible missing");
   physical={};tick+=10;poll();physical.stick[turn].y=-1;physical.stick[move].x=.8f;tick+=10;
-  auto wheel=poll();check((wheel.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER)&&wheel.sThumbRX>0&&wheel.sThumbLX==0,"Left layout wheel/select missing");
+  auto wheel=poll();check((wheel.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER)&&wheel.sThumbRX==0&&wheel.sThumbLX==axis(kharvox::fullTravelMovementStick({.8f,0}).x),"Left layout wheel missing or blocked movement");
   physical={};tick+=10;poll();physical.lower[full?1:0]=true;tick+=10;
   check(poll().wButtons&XINPUT_GAMEPAD_Y,"Left layout Flame Belch missing");
   physical={};tick+=10;poll(false,true);physical.click[1]=true;tick+=10;poll(false,true);tick+=610;
@@ -65,7 +66,8 @@ int main(){try{
    h.stick[1].y=-1;auto p=route(10);
    check(m.wheelHeld&&p.wButtons==XINPUT_GAMEPAD_RIGHT_SHOULDER&&!p.bRightTrigger&&!p.bLeftTrigger,"Calibration blocked wheel or leaked combat");
    h.stick[0]={.6f,.8f};p=route(20);
-   check(p.sThumbRX==axis(.6f)&&p.sThumbRY==axis(.8f)&&!p.sThumbLX&&!p.sThumbLY,"Calibration blocked weapon selection");
+   {const auto mv=kharvox::fullTravelMovementStick({.6f,.8f});
+    check(!p.sThumbRX&&!p.sThumbRY&&p.sThumbLX==axis(mv.x)&&p.sThumbLY==axis(mv.y),"Calibration wheel leaked right axes or blocked movement");}
    h.stick={};p=route(30);
    check(!m.wheelHeld&&!p.wButtons&&!p.bRightTrigger&&!p.bLeftTrigger,"Calibration did not release wheel to confirm");
    h.stick[1].y=1;p=route(40);
@@ -95,7 +97,7 @@ int main(){try{
   check(mapping.map(raw,false,2).sThumbLY==axis(.9f),"Menu navigation received travel compensation");
   raw={};mapping.map(raw,true,3);raw.stick[0].x=.7f;raw.stick[1].y=-1;
   auto wheel=mapping.map(raw,true,4);
-  check(wheel.sThumbRX==axis(.7f)&&wheel.sThumbLX==0&&wheel.sThumbLY==0,"Weapon wheel received travel compensation");
+  check(wheel.sThumbRX==0&&wheel.sThumbLX==axis(kharvox::fullTravelMovementStick({.7f,0}).x)&&wheel.sThumbLY==0,"Weapon wheel lost travel-compensated movement");
   raw={};Snapshot room{};room.active=true;room.tick=GetTickCount64();room.pad=mapping.map(raw,true,5);
   clear();publish(room);followStick({.7f,.1f});XINPUT_STATE output{};
   check(getState(0,&output)==ERROR_SUCCESS&&output.Gamepad.sThumbLX==axis(.7f)&&output.Gamepad.sThumbLY==axis(.1f),"Roomscale received travel compensation");
@@ -260,15 +262,15 @@ int main(){try{
   check(m.map(h,false,++tick,false,false,true).wButtons==XINPUT_GAMEPAD_B,"Camera transition swallowed held tutorial B");
   check(!(m.map(h,true,++tick).wButtons&XINPUT_GAMEPAD_A),"Held tutorial B became gameplay Jump");
  }
- GameplayMapping routing;HandsInput hands;routing.map(hands,true,900);hands.upper[1]=true;hands.trigger[1]=1;hands.grip[1]=true;
- auto pad=routing.map(hands,true,1000);check((pad.wButtons&XINPUT_GAMEPAD_A)&&!(pad.wButtons&XINPUT_GAMEPAD_B)&&pad.bRightTrigger==255&&pad.bLeftTrigger==255,"KHARVOX Jump/fire/mod mapping incorrect");
- hands.upper[1]=false;hands.lower[1]=true;pad=routing.map(hands,true,1010);
- check((pad.wButtons&XINPUT_GAMEPAD_B)&&!(pad.wButtons&XINPUT_GAMEPAD_LEFT_THUMB),"Physical A did not route Dash");
- pad=routing.map(hands,false,1020);check(!(pad.wButtons&XINPUT_GAMEPAD_A),"Held Dash became menu confirm");
+ GameplayMapping routing;HandsInput hands;routing.map(hands,true,900);hands.lower[1]=true;hands.trigger[1]=1;hands.grip[1]=true;
+ auto pad=routing.map(hands,true,1000);check((pad.wButtons&XINPUT_GAMEPAD_A)&&!(pad.wButtons&XINPUT_GAMEPAD_B)&&pad.bRightTrigger==255&&pad.bLeftTrigger==255,"Right A Jump/fire/mod mapping incorrect");
+ hands.lower[1]=false;hands.upper[1]=true;pad=routing.map(hands,true,1010);
+ check((pad.wButtons&XINPUT_GAMEPAD_B)&&!(pad.wButtons&XINPUT_GAMEPAD_LEFT_THUMB),"Physical B did not route Dash");
+ hands.upper[1]=false;hands.lower[1]=true;pad=routing.map(hands,false,1020);check(!(pad.wButtons&XINPUT_GAMEPAD_A),"Held Jump became menu confirm");
  hands.lower[1]=false;routing.map(hands,false,1030);hands.lower[1]=true;pad=routing.map(hands,false,1040);check(pad.wButtons&XINPUT_GAMEPAD_A,"Fresh menu confirm missing");
  hands={};routing.map(hands,true,1100);hands.lower[0]=true;pad=routing.map(hands,true,1200);check((pad.wButtons&XINPUT_GAMEPAD_Y)&&!(pad.wButtons&(XINPUT_GAMEPAD_X|XINPUT_GAMEPAD_DPAD_LEFT)),"X must emit native Flame Belch Y only");
  hands.lower[0]=false;hands.stick[1].y=1;pad=routing.map(hands,true,1201);check(pad.wButtons==XINPUT_GAMEPAD_DPAD_RIGHT&&!pad.sThumbRX,"Right stick up did not select Crucible exclusively");
- hands.stick[1]={.8f,.8f};pad=routing.map(hands,true,1201);check(!(pad.wButtons&XINPUT_GAMEPAD_DPAD_RIGHT)&&pad.sThumbRX==axis(.8f),"Diagonal turn accidentally selected Crucible");
+ hands.stick[1]={.8f,.8f};pad=routing.map(hands,true,1201);check(!(pad.wButtons&XINPUT_GAMEPAD_DPAD_RIGHT)&&!pad.sThumbRX,"Diagonal right stick selected Crucible or turned");
  hands.stick[1].y=0;hands.trigger[0]=1;pad=routing.map(hands,true,1202);check((pad.wButtons&XINPUT_GAMEPAD_LEFT_SHOULDER)&&!(pad.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER)&&!pad.bLeftTrigger&&!(pad.wButtons&XINPUT_GAMEPAD_Y),"Left trigger did not route equipment fire via native JOY5");
  hands.trigger[0]=0;hands.grip[0]=true;pad=routing.map(hands,true,1203);check(pad.wButtons==XINPUT_GAMEPAD_DPAD_LEFT,"Left grip must send only D-pad Left for equipment cycling");hands.grip[0]=false;
  hands.grip[0]=true;pad=routing.map(hands,true,1300);check(!pad.wButtons,"Held left grip repeated equipment or opened weapon wheel");
@@ -277,21 +279,23 @@ int main(){try{
  check(pad.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER,"Right stick down did not open wheel");
  hands.stick[0]={.6f,.8f};hands.stick[1]={.3f,-.6f};hands.trigger={1,1};hands.grip={true,true};hands.click[1]=true;
  pad=routing.map(hands,true,1410);
- check(pad.wButtons==XINPUT_GAMEPAD_RIGHT_SHOULDER&&!pad.sThumbLX&&!pad.sThumbLY&&pad.sThumbRX==axis(.6f)&&pad.sThumbRY==axis(.8f)&&!pad.bLeftTrigger&&!pad.bRightTrigger,"Wheel did not preserve readable-canvas selection and suppress combat/movement");
+ {const auto mv=kharvox::fullTravelMovementStick({.6f,.8f});
+  check(pad.wButtons==XINPUT_GAMEPAD_RIGHT_SHOULDER&&pad.sThumbLX==axis(mv.x)&&pad.sThumbLY==axis(mv.y)&&!pad.sThumbRX&&!pad.sThumbRY&&!pad.bLeftTrigger&&!pad.bRightTrigger,"Wheel leaked right axes, blocked movement, or leaked combat");}
  s.pad=pad;s.active=true;s.tick=GetTickCount64();publish(s);followStick({1,1});followTurn(1);
- check(getState(0,&output)==ERROR_SUCCESS&&!output.Gamepad.sThumbLX&&!output.Gamepad.sThumbLY&&output.Gamepad.sThumbRX==pad.sThumbRX&&output.Gamepad.sThumbRY==pad.sThumbRY,"Body following polluted wheel selection");
+ check(getState(0,&output)==ERROR_SUCCESS&&std::abs(output.Gamepad.sThumbLX-pad.sThumbLX)<=1&&std::abs(output.Gamepad.sThumbLY-pad.sThumbLY)<=1&&!output.Gamepad.sThumbRX&&!output.Gamepad.sThumbRY,"Body following polluted wheel state");
  followStick({});followTurn(0);hands={};pad=routing.map(hands,true,1420);check(!(pad.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER),"Wheel did not confirm on release");
  {
   GameplayMapping wheel;HandsInput directions;wheel.map(directions,true,1421);
   directions.stick[1].y=-1;
   for(const auto v:std::array<XrVector2f,4>{{{1,0},{-1,0},{0,1},{0,-1}}}){
    directions.stick[0]=v;const auto selection=wheel.map(directions,true,1422);
-   check(selection.sThumbRX==axis(v.x)&&selection.sThumbRY==axis(v.y),"Wheel cardinal direction mapping incorrect");
+   const auto mv=kharvox::fullTravelMovementStick({v.x,v.y});
+   check(!selection.sThumbRX&&!selection.sThumbRY&&selection.sThumbLX==axis(mv.x)&&selection.sThumbLY==axis(mv.y),"Wheel leaked right axes or blocked movement");
   }
   directions.stick[1]={.5f,0};directions.stick[0]={.7f,.4f};
   const auto normal=wheel.map(directions,true,1423);
   check(std::abs(std::hypot(float(normal.sThumbLX),float(normal.sThumbLY))/32767.f-.9374654f)<.0001f&&
-        std::abs(normal.sThumbLX*.4f-normal.sThumbLY*.7f)<1.f&&normal.sThumbRX==axis(.5f),"Wheel exit lost compensated movement direction or changed turn");
+        std::abs(normal.sThumbLX*.4f-normal.sThumbLY*.7f)<1.f&&!normal.sThumbRX,"Wheel exit lost compensated movement direction or turned");
  }
  hands.grip[0]=true;pad=routing.map(hands,true,1430);check(pad.wButtons==XINPUT_GAMEPAD_DPAD_LEFT,"Fresh offhand grip must cycle equipment without wheel input");
  pad=routing.map(hands,true,1530);check(!pad.wButtons,"Held offhand grip retained equipment/wheel input");
@@ -299,8 +303,8 @@ int main(){try{
  hands={};routing.map(hands,false,1451);hands.stick[1].y=1;pad=routing.map(hands,false,1452);check(!(pad.wButtons&XINPUT_GAMEPAD_DPAD_RIGHT),"Menu right stick up activated Crucible");
  hands={};routing.map(hands,true,1460);hands.stick[1].y=-1;pad=routing.map(hands,true,1470,true);check(pad.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER,"Legacy config lost new wheel binding");
  hands={};hands.trigger[1]=1;hands.grip[1]=true;pad=routing.map(hands,false,1500);check(!pad.bRightTrigger&&!(pad.wButtons&XINPUT_GAMEPAD_RIGHT_SHOULDER),"Held attack/mod crossed menu transition");
- hands={};routing.map(hands,false,1510);hands.lower[1]=true;pad=routing.map(hands,true,1520);check(!(pad.wButtons&XINPUT_GAMEPAD_B),"Held confirm became dash");
- hands={};routing.map(hands,true,1530);hands.lower[1]=true;pad=routing.map(hands,true,1540,true);check((pad.wButtons&XINPUT_GAMEPAD_B)&&!(pad.wButtons&XINPUT_GAMEPAD_LEFT_THUMB),"Old config must still map right A to Dash");
+ hands={};routing.map(hands,false,1510);hands.lower[1]=true;pad=routing.map(hands,true,1520);check(!(pad.wButtons&XINPUT_GAMEPAD_A),"Held confirm became gameplay jump");
+ hands={};routing.map(hands,true,1530);hands.lower[1]=true;pad=routing.map(hands,true,1540,true);check((pad.wButtons&XINPUT_GAMEPAD_A)&&!(pad.wButtons&XINPUT_GAMEPAD_LEFT_THUMB),"Legacy flag must not change Right A Jump mapping");
  hands={};routing.map(hands,false,1600);hands.stick[1]={.2f,-1};pad=routing.map(hands,false,1610);
  check(pad.wButtons==XINPUT_GAMEPAD_RIGHT_THUMB&&!pad.sThumbRX&&!pad.sThumbRY,"Menu stick-down did not emit R3 exclusively");
  hands.stick[1].y=1;pad=routing.map(hands,false,1611);
@@ -312,6 +316,19 @@ int main(){try{
  hands={};routing.map(hands,true,1650);hands.stick[1].y=-1;routing.map(hands,true,1660);pad=routing.map(hands,false,1670);
  check(!(pad.wButtons&(XINPUT_GAMEPAD_RIGHT_THUMB|XINPUT_GAMEPAD_RIGHT_SHOULDER)),"Held wheel confirmed graphics after menu transition");
  hands={};routing.map(hands,false,1680);hands.stick[1].y=-1;pad=routing.map(hands,false,1690);check(pad.wButtons&XINPUT_GAMEPAD_RIGHT_THUMB,"Fresh apply after transition missing");
+ {
+  // Flame Belch has its own action (separate from stick_click) so a runtime
+  // binding UI can rebind it without also moving Use/Melee off the same
+  // physical control; the two must combine freely, never exclude each other.
+  GameplayMapping m;HandsInput h;m.map(h,true,1);
+  h.flameBelch[1]=true;auto p=m.map(h,true,10);
+  check(p.wButtons==XINPUT_GAMEPAD_Y,"Flame Belch action did not route to Y on its own");
+  h.click[1]=true;p=m.map(h,true,20);
+  check((p.wButtons&XINPUT_GAMEPAD_Y)&&(p.wButtons&XINPUT_GAMEPAD_LEFT_THUMB),"Flame Belch action and Use must combine, not exclude each other");
+  h.flameBelch[1]=false;p=m.map(h,true,30);
+  check(!(p.wButtons&XINPUT_GAMEPAD_Y)&&(p.wButtons&XINPUT_GAMEPAD_LEFT_THUMB),"Releasing the Flame Belch action must not also drop Use");
+  h.click[1]=false;p=m.map(h,true,300);check(!p.wButtons,"Flame Belch action leaked after release");
+ }
  GameplayMapping demonMap;HandsInput demonInput{};
  auto demonRoute=[&](bool demon,ULONGLONG tick){return demonMap.map(demonInput,true,tick,false,false,false,demon);};
  demonRoute(false,2000);demonInput.stick[1].y=-1;demonInput.grip[0]=true;demonInput.trigger[1]=1;

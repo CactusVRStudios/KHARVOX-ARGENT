@@ -16,6 +16,7 @@
 #include "DesktopWindow.h"
 #include <vulkan/vulkan_win32.h>
 #include "FrameTiming.h"
+#include "FenceTrace.h"
 #include "PresentAnalysis.h"
 #include "CommandDispatchCache.h"
 #include "StereoReadback.h"
@@ -32,6 +33,7 @@
 #include <unordered_map>
 #include <map>
 #include <fstream>
+#include "sfs/GazeVrs.h"
 
 namespace {
 std::recursive_mutex stateMutex;
@@ -160,6 +162,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci,c
     const auto runtimeKind=kharvox::classifyOpenXRRuntime(kharvox::activeOpenXRRuntimeManifest());
     const bool steamRuntimeAuxiliary=gameProcess()&&kharvox::shouldPassthroughSteamRuntimeAuxiliary(runtimeKind,nested,app?app:"");
     if(game){argent::installStartupCrashTrace();argent::log(std::string("vkCreateInstance app=")+(app?app:"unknown"));}
+    if(game&&!steamRuntimeAuxiliary)argent::camera::disableDeviceRayTracing();
     if(steamRuntimeAuxiliary)argent::log(std::string("SteamVR auxiliary Vulkan instance passthrough app=")+(app?app:"unknown")+" nested="+std::to_string(nested));
     if(game&&argent::sfs::vrEnabled()&&argent::sfs::sourceRingRequested()){
         auto extent=requestedEyeExtent();
@@ -279,6 +282,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
         }
         argent::log("GPU_NV_DIAGNOSTICS enabled="+std::to_string(nvDiagnostics)+" flags="+std::to_string(nvDiagnostics?nvConfig.flags:0)+" resourceTracking="+std::to_string(nvDiagnostics&&(nvConfig.flags&VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV))+" shaderErrors="+std::to_string(nvDiagnostics&&(nvConfig.flags&VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV)));
     }
+    bool vrsEnabled=false,addVrsFeatures=false;VkExtent2D vrsTexel{};VkPhysicalDeviceShadingRateImageFeaturesNV vrsFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADING_RATE_IMAGE_FEATURES_NV};
     bool waterRobustness=false,addWaterRobustness=false,addressReport=false,addAddressReport=false,fgExternalSemaphore=false;
     VkPhysicalDevicePipelineRobustnessFeaturesEXT waterFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
     VkPhysicalDeviceAddressBindingReportFeaturesEXT addressFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
@@ -290,6 +294,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
         if(argent::fg::requested()&&has(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME))required.emplace_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
         fgExternalSemaphore=argent::fg::requested()&&has(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
         if(fgExternalSemaphore)required.emplace_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+        // Newer DLSS DLLs (3.x / 310.x) create their Vulkan feature with push descriptors;
+        // the 2021 engine only enables what DLSS 2.x needed.
+        {bool engine=false;for(uint32_t k=0;k<ci->enabledExtensionCount;++k)if(!std::strcmp(ci->ppEnabledExtensionNames[k],VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))engine=true;
+         const bool add=!engine&&has(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);if(add)required.emplace_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+         std::string list;for(uint32_t k=0;k<ci->enabledExtensionCount;++k){if(k)list+=',';list+=ci->ppEnabledExtensionNames[k];}
+         argent::log("DLSS_DEVICE pushDescriptor engine="+std::to_string(engine)+" added="+std::to_string(add)+" engineExtensions="+list);}
 
         auto features=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(i.gipa(i.handle,"vkGetPhysicalDeviceFeatures2"));
         if(features&&has(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME)&&has(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)){
@@ -311,6 +321,23 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
             addressReport=addressFeatures.reportAddressBinding==VK_TRUE;addAddressReport=addressReport;
             for(auto node=static_cast<const VkBaseInStructure*>(ci->pNext);node;node=node->pNext)if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT){addressReport=addressReport&&reinterpret_cast<const VkPhysicalDeviceAddressBindingReportFeaturesEXT*>(node)->reportAddressBinding;addAddressReport=false;}
             if(addressReport)required.emplace_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+        }
+        // Gaze-following VRS (sfs/GazeVrs.h). The NV shading-rate image may not
+        // coexist with KHR fragment shading rate features: skip if the game uses those.
+        if(argent::gaze::vrsRequested()&&features&&has(VK_NV_SHADING_RATE_IMAGE_EXTENSION_NAME)){
+            bool khr=false,present=false;
+            for(auto node=static_cast<const VkBaseInStructure*>(ci->pNext);node;node=node->pNext){
+                if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR){auto f=reinterpret_cast<const VkPhysicalDeviceFragmentShadingRateFeaturesKHR*>(node);khr=f->pipelineFragmentShadingRate||f->primitiveFragmentShadingRate||f->attachmentFragmentShadingRate;}
+                if(node->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADING_RATE_IMAGE_FEATURES_NV){present=true;vrsFeatures=*reinterpret_cast<const VkPhysicalDeviceShadingRateImageFeaturesNV*>(node);vrsFeatures.pNext=nullptr;}
+            }
+            VkPhysicalDeviceShadingRateImageFeaturesNV supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADING_RATE_IMAGE_FEATURES_NV};VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};query.pNext=&supported;features(p,&query);
+            vrsEnabled=!khr&&supported.shadingRateImage&&(!present||vrsFeatures.shadingRateImage);addVrsFeatures=vrsEnabled&&!present;
+            if(addVrsFeatures){vrsFeatures={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADING_RATE_IMAGE_FEATURES_NV};vrsFeatures.shadingRateImage=VK_TRUE;}
+            if(vrsEnabled){required.emplace_back(VK_NV_SHADING_RATE_IMAGE_EXTENSION_NAME);
+                VkPhysicalDeviceShadingRateImagePropertiesNV rate{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADING_RATE_IMAGE_PROPERTIES_NV};VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};props.pNext=&rate;
+                auto properties=reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(i.gipa(i.handle,"vkGetPhysicalDeviceProperties2"));if(properties)properties(p,&props);
+                vrsTexel=rate.shadingRateTexelSize;vrsEnabled=vrsTexel.width&&vrsTexel.height&&rate.shadingRatePaletteSize>=3;}
+            argent::log("VRS_DEVICE supported="+std::to_string(supported.shadingRateImage)+" khrInUse="+std::to_string(khr)+" enabled="+std::to_string(vrsEnabled)+" texel="+std::to_string(vrsTexel.width)+"x"+std::to_string(vrsTexel.height));
         }
         argent::log("WATER_ROBUSTNESS_FEATURE enabled="+std::to_string(waterRobustness)+" scope=water-pipeline-only");
         argent::log("GPU_ADDRESS_REPORT enabled="+std::to_string(addressReport));
@@ -342,6 +369,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
     auto runtimeNvFeatures=nvFeatures;auto runtimeNvConfig=nvConfig;
     if(addNvFeatures){nvFeatures.pNext=const_cast<void*>(modified.pNext);modified.pNext=&nvFeatures;runtimeNvFeatures.pNext=const_cast<void*>(runtimeModified.pNext);runtimeModified.pNext=&runtimeNvFeatures;}
     if(addNvConfig){nvConfig.pNext=modified.pNext;modified.pNext=&nvConfig;runtimeNvConfig.pNext=runtimeModified.pNext;runtimeModified.pNext=&runtimeNvConfig;}
+    auto runtimeVrsFeatures=vrsFeatures;
+    if(addVrsFeatures){vrsFeatures.pNext=const_cast<void*>(modified.pNext);modified.pNext=&vrsFeatures;runtimeVrsFeatures.pNext=const_cast<void*>(runtimeModified.pNext);runtimeModified.pNext=&runtimeVrsFeatures;}
     if(addWaterRobustness){waterFeatures.pNext=const_cast<void*>(modified.pNext);modified.pNext=&waterFeatures;runtimeWaterFeatures.pNext=const_cast<void*>(runtimeModified.pNext);runtimeModified.pNext=&runtimeWaterFeatures;}
     if(addAddressReport){addressFeatures.pNext=const_cast<void*>(modified.pNext);modified.pNext=&addressFeatures;runtimeAddressFeatures.pNext=const_cast<void*>(runtimeModified.pNext);runtimeModified.pNext=&runtimeAddressFeatures;}
     auto runtimeFaultFeatures=faultFeatures;
@@ -355,15 +384,35 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
         if(!present){mv.multiview=VK_TRUE;mv.pNext=const_cast<void*>(modified.pNext);modified.pNext=&mv;
             runtimeMv.multiview=VK_TRUE;runtimeMv.pNext=const_cast<void*>(runtimeModified.pNext);runtimeModified.pNext=&runtimeMv;}
     }
+    // One extra graphics-family queue, used only for source-ring acquire signals
+    // (see SourceRing::signalQueue_). ARGENT_ACQUIRE_SIGNAL_QUEUE=0 disables it.
+    std::vector<VkDeviceQueueCreateInfo> queueInfos;std::vector<std::vector<float>> queuePriorities;
+    uint32_t signalFamily=UINT32_MAX,signalIndex=0;
+    {char env[8]{};const bool off=GetEnvironmentVariableA("ARGENT_ACQUIRE_SIGNAL_QUEUE",env,sizeof(env))==1&&env[0]=='0';
+     auto familyProps=reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(i.gipa(i.handle,"vkGetPhysicalDeviceQueueFamilyProperties"));
+     if(i.game&&sfsRequested&&argent::sfs::sourceRingRequested()&&!off&&familyProps&&ci->pQueueCreateInfos){
+      uint32_t fc=0;familyProps(p,&fc,nullptr);std::vector<VkQueueFamilyProperties> fp(fc);familyProps(p,&fc,fp.data());
+      queueInfos.assign(ci->pQueueCreateInfos,ci->pQueueCreateInfos+ci->queueCreateInfoCount);queuePriorities.resize(queueInfos.size());
+      for(size_t k=0;k<queueInfos.size();++k){auto& q=queueInfos[k];
+       if(signalFamily==UINT32_MAX&&q.queueFamilyIndex<fc&&(fp[q.queueFamilyIndex].queueFlags&VK_QUEUE_GRAPHICS_BIT)&&!q.flags&&q.queueCount<fp[q.queueFamilyIndex].queueCount&&q.pQueuePriorities){
+        queuePriorities[k].assign(q.pQueuePriorities,q.pQueuePriorities+q.queueCount);queuePriorities[k].push_back(1.0f);
+        signalFamily=q.queueFamilyIndex;signalIndex=q.queueCount;q.queueCount+=1;q.pQueuePriorities=queuePriorities[k].data();}}
+      if(signalFamily!=UINT32_MAX){modified.pQueueCreateInfos=queueInfos.data();runtimeModified.pQueueCreateInfos=queueInfos.data();}
+      argent::log("ACQUIRE_SIGNAL_QUEUE requested="+std::to_string(signalFamily!=UINT32_MAX)+" family="+std::to_string(signalFamily)+" index="+std::to_string(signalIndex));
+     }else if(i.game&&off)argent::log("ACQUIRE_SIGNAL_QUEUE disabled=1");}
     auto create=reinterpret_cast<PFN_vkCreateDevice>(get(i.handle,"vkCreateDevice"));
     VkResult r=VK_ERROR_INITIALIZATION_FAILED;
     char steamDefer[8]{};
     const bool deferSteamXrDevice=i.game&&GetEnvironmentVariableA("ARGENT_STEAMVR_DEFER_XR_DEVICE",steamDefer,sizeof(steamDefer))==1&&steamDefer[0]=='1';
     if(deferSteamXrDevice)argent::log("XR_VULKAN_DEVICE deferred: SteamVR safe-start uses normal game vkCreateDevice");
+    if(i.game&&sfsRequested)argent::camera::deepenParticleRing();
     if(deferSteamXrDevice||!i.game||!argent::xrCreateGameDevice(get,gdpa,i.handle,p,&runtimeModified,&modified,a,out,r))r=create(p,&modified,a,out);
     if(r==VK_SUCCESS){
         auto s=std::make_shared<State>();s->device=*out;s->physical=p;s->instance=i.handle;s->gipa=i.gipa;s->gdpa=gdpa;s->setLoaderData=setData;s->game=i.game;
         s->framegenUpdateAfterBind=fgFeatures.enabled();
+        if(signalFamily!=UINT32_MAX){VkQueue sq{};reinterpret_cast<PFN_vkGetDeviceQueue>(gdpa(*out,"vkGetDeviceQueue"))(*out,signalFamily,signalIndex,&sq);
+            if(sq&&setData&&setData(*out,sq)!=VK_SUCCESS)sq=VK_NULL_HANDLE;s->acquireSignalQueue=sq;
+            argent::log("ACQUIRE_SIGNAL_QUEUE created="+std::to_string(sq!=VK_NULL_HANDLE));}
         s->framegenExternalSemaphore=fgExternalSemaphore;
         if(argent::fg::requested())argent::log("FRAMEGEN_DEVICE sampledImageUpdateAfterBind="+std::to_string(s->framegenUpdateAfterBind)+" supported="+std::to_string(fgSupported));
         uint32_t count=0;auto families=reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(i.gipa(i.handle,"vkGetPhysicalDeviceQueueFamilyProperties"));
@@ -371,17 +420,17 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
         if(sfsRequested){
             VkPhysicalDeviceMemoryProperties memory{};
             reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(i.gipa(i.handle,"vkGetPhysicalDeviceMemoryProperties"))(p,&memory);
+            VkPhysicalDeviceProperties properties{};reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(i.gipa(i.handle,"vkGetPhysicalDeviceProperties"))(p,&properties);
             auto config=argent::sfs::vrEnabled()?argent::sfs::eternalProfile():argent::sfs::Configuration{};
-            if(!argent::sfs::initialize(*out,p,gdpa,memory,config)){
+            if(!argent::sfs::initialize(*out,p,gdpa,memory,config,properties.limits.minUniformBufferOffsetAlignment)){
                 reinterpret_cast<PFN_vkDestroyDevice>(gdpa(*out,"vkDestroyDevice"))(*out,a);*out=VK_NULL_HANDLE;return VK_ERROR_INITIALIZATION_FAILED;
             }
             if(gpuCheckpoints)argent::sfs::enableGpuCheckpoints(*out,gdpa);
             if(gpuFault)argent::sfs::enableGpuFaultReport(*out,gdpa);
             if(waterRobustness)argent::sfs::enableWaterRobustness(*out);
-            {
-                VkPhysicalDeviceProperties properties{};reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(i.gipa(i.handle,"vkGetPhysicalDeviceProperties"))(p,&properties);
-                argent::sfs::configurePerformanceGpu(*out,properties.limits.timestampPeriod,uint32_t(s->families.size()),s->families.data());
-            }
+            if(vrsEnabled){uint32_t family=UINT32_MAX;for(uint32_t qi=0;qi<ci->queueCreateInfoCount;++qi){const auto f=ci->pQueueCreateInfos[qi].queueFamilyIndex;if(f<s->families.size()&&(s->families[f].queueFlags&VK_QUEUE_GRAPHICS_BIT)&&!ci->pQueueCreateInfos[qi].flags){family=f;break;}}
+                if(family==UINT32_MAX||!argent::sfs::GazeVrs::instance().init(*out,gdpa,setData,memory,vrsTexel,family,s->queueMutex.get(),[](const std::string& m){argent::log(m);}))argent::log("VRS_DISABLED init");}
+            argent::sfs::configurePerformanceGpu(*out,properties.limits.timestampPeriod,uint32_t(s->families.size()),s->families.data());
             s->sfs=true;for(uint32_t qi=0;qi<ci->queueCreateInfoCount;++qi)s->queueFamilies.push_back(ci->pQueueCreateInfos[qi].queueFamilyIndex);argent::log(argent::sfs::vrEnabled()?"SFS_VR active: experimental Eternal camera and OpenXR projection":"SFS_ENGINE_PROBE active: multiview internals, desktop mono output, no XR projection");
         }
         if(s->sfs&&argent::sfs::vrEnabled()){
@@ -392,14 +441,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
         {std::lock_guard<std::recursive_mutex> l(stateMutex);devices[key(*out)]=s;deviceGeneration.fetch_add(1,std::memory_order_release);}
         argent::xrBindGameDevice(*out,gdpa);
     }
-    if(i.game)argent::log("vkCreateDevice result="+std::to_string(r));return r;
+    if(i.game){argent::log("vkCreateDevice result="+std::to_string(r));argent::camera::logDeviceRayTracing();}return r;
 }
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
     auto s=deviceOf(key(d));if(!s)return;
     if(s->game)argent::waitStereoOutput();
     for(auto& m:s->mirrors)m.second->destroy(*s);s->mirrors.clear();
     if(s->game){argent::camera::stop();argent::shutdownXR(d);}
-    if(s->game){s->proc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(d);argent::fg::destroyIdle(d);}
+    if(s->game){s->proc<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(d);argent::fencetrace::doneStop();argent::fg::destroyIdle(d);}
     if(s->sfs)argent::sfs::shutdown(d);
     argent::capture::forgetDevice(d);
     {std::lock_guard<std::recursive_mutex> l(stateMutex);devices.erase(key(d));deviceGeneration.fetch_add(1,std::memory_order_release);}
@@ -530,9 +579,11 @@ VkResult prepareStereo(const std::shared_ptr<State>& s,VkSwapchainKHR sc,uint32_
 VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(VkDevice d,VkSwapchainKHR sc,uint64_t timeout,VkSemaphore sem,VkFence fence,uint32_t* image){
  auto s=deviceOf(key(d));VkResult r;
  if(s->game)argent::waitStereoOutput(); // before queue lock or native source reuse
+ if(s->game)argent::fencetrace::acquireBegin();
+ if(s->game&&argent::fencetrace::on())argent::fencetrace::noteAcquireSemaphore(sem);
  if(argent::sfs::sourceSwapchain(d,sc)){static argent::FrameTiming::Totals t;argent::FrameTiming timing("sourceAcquire",t);std::lock_guard<std::recursive_mutex> lock(*s->queueMutex);r=argent::sfs::acquireSource(d,sc,timeout,sem,fence,image);}
  else r=s->proc<PFN_vkAcquireNextImageKHR>("vkAcquireNextImageKHR")(d,sc,timeout,sem,fence,image);
- if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR){if(quadSteamPrepareAllowed(s))argent::prepareSteamFrame(*s,sc);const auto prepared=prepareStereo(s,sc,*image);if(prepared!=VK_SUCCESS)return prepared;}return r;
+ if(r==VK_SUCCESS||r==VK_SUBOPTIMAL_KHR){if(quadSteamPrepareAllowed(s))argent::prepareSteamFrame(*s,sc);const auto prepared=prepareStereo(s,sc,*image);if(s->game)argent::fencetrace::acquireEnd();if(prepared!=VK_SUCCESS)return prepared;}return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImage2KHR(VkDevice d,const VkAcquireNextImageInfoKHR* info,uint32_t* image){
  auto s=deviceOf(key(d));if(argent::sfs::sourceSwapchain(d,info->swapchain))return info->deviceMask==1?vkAcquireNextImageKHR(d,info->swapchain,info->timeout,info->semaphore,info->fence,image):VK_ERROR_FEATURE_NOT_PRESENT;
@@ -548,7 +599,8 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(VkDevice d,const VkSwapchain
       if(!s->graphicsQueue)return VK_ERROR_INITIALIZATION_FAILED;
       if(!argent::sfs::sourceRingActive(d)){VkPhysicalDeviceMemoryProperties mem{};
        reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(s->gipa(s->instance,"vkGetPhysicalDeviceMemoryProperties"))(s->physical,&mem);
-       if(!argent::sfs::configureSourceRing(d,s->gdpa,mem,s->graphicsQueue,nullptr,nullptr))return VK_ERROR_INITIALIZATION_FAILED;}
+       if(!argent::sfs::configureSourceRing(d,s->gdpa,mem,s->graphicsQueue,nullptr,nullptr))return VK_ERROR_INITIALIZATION_FAILED;
+       argent::sfs::setSourceSignalQueue(d,s->acquireSignalQueue);}
       if(ci->oldSwapchain){auto old=s->mirrors.find(ci->oldSwapchain);if(old!=s->mirrors.end()){old->second->destroy(*s);s->mirrors.erase(old);}}
       modified.imageArrayLayers=2;
       if(s->queueFamilies.size()>1){modified.imageSharingMode=VK_SHARING_MODE_CONCURRENT;modified.queueFamilyIndexCount=uint32_t(s->queueFamilies.size());modified.pQueueFamilyIndices=s->queueFamilies.data();}
@@ -586,6 +638,7 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(VkDevice d,VkSwapchainKHR sc,co
 VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue q,const VkPresentInfoKHR* p){
     argent::PresentAnalysis analysis(argent::presentation::gameplayInput.load());
     auto s=deviceOf(key(q));if(!s)return VK_ERROR_DEVICE_LOST;
+    if(s->game)argent::fencetrace::present();
     bool consumed=false;argent::Source source;State::Queue queue{};bool known=false;
     if(s->game&&p->swapchainCount==1){
         {std::lock_guard<std::recursive_mutex> l(stateMutex);auto si=s->sources.find(p->pSwapchains[0]);auto qi=s->queues.find(q);
@@ -605,7 +658,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue q,const VkPresentInfoKH
                   mirror->second->present(*s,eye,q,argent::DesktopMirrorPacing::Clock::now(),extent,layout,true);
                 }catch(const std::exception& e){argent::log(e.what());}
               };
-            consumed=argent::presentStereoFrame(*s,pair,p->waitSemaphoreCount,p->pWaitSemaphores,finalMirror);
+            consumed=argent::presentStereoFrame(*s,pair,p->waitSemaphoreCount,p->pWaitSemaphores,finalMirror,q);
             if(!consumed){auto n=++sfsPresentMiss;if(n<=8||(argent::extendedLogging()&&n%120==0))argent::log("SFS_PRESENT_NOT_CONSUMED count="+std::to_string(n)+" image="+std::to_string(p->pImageIndices[0])+" sourcePresent="+std::to_string(sourcePresent));}
           }else{
             auto n=++sfsPairMiss;if(n<=8||(argent::extendedLogging()&&n%120==0))argent::log("SFS_PRESENT_NO_PAIR count="+std::to_string(n)+" image="+std::to_string(p->pImageIndices[0])+" images="+std::to_string(source.images.size())+" extent="+std::to_string(source.extent.width)+"x"+std::to_string(source.extent.height));
@@ -635,7 +688,26 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue q,uint32_t n,const VkSubmit
  std::unique_lock<std::recursive_mutex> lock(*s->queueMutex);
  if(s->game&&s->sfs&&argent::fg::requested()){auto pose=argent::sfs::submissionPose(s->device);for(uint32_t i=0;i<n;++i)argent::fg::submitting(q,p[i].commandBufferCount,p[i].pCommandBuffers,&pose);}
  {static argent::FrameTiming::Totals camera;argent::FrameTiming timing("cameraSubmit",camera);observeCamera(s,[&](auto& c){for(uint32_t i=0;i<n;++i)c.submit(q,p[i].commandBufferCount,p[i].pCommandBuffers);});}
+ uint64_t traceSerial=0;std::function<std::string(bool,double)> probeReader;
+ if(argent::fencetrace::on()){uint32_t family=UINT32_MAX,index=UINT32_MAX;{std::lock_guard<std::recursive_mutex> l(stateMutex);auto it=s->queues.find(q);if(it!=s->queues.end()){family=it->second.family;index=it->second.index;}}std::string census;if(argent::gpuProbe()&&s->sfs&&family<s->families.size()&&!(s->families[family].queueFlags&VK_QUEUE_GRAPHICS_BIT)&&(s->families[family].queueFlags&VK_QUEUE_COMPUTE_BIT)){std::vector<VkCommandBuffer> cbs;for(uint32_t i=0;i<n;++i)cbs.insert(cbs.end(),p[i].pCommandBuffers,p[i].pCommandBuffers+p[i].commandBufferCount);census=argent::sfs::dispatchCensus(s->device,uint32_t(cbs.size()),cbs.data());}
+  if(argent::gpuProbe()&&s->sfs&&s->game&&family<s->families.size()&&(s->families[family].queueFlags&(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT))){std::vector<VkCommandBuffer> cbs;for(uint32_t i=0;i<n;++i)cbs.insert(cbs.end(),p[i].pCommandBuffers,p[i].pCommandBuffers+p[i].commandBufferCount);probeReader=argent::sfs::probeSubmit(s->device,uint32_t(cbs.size()),cbs.data());}
+  traceSerial=argent::fencetrace::record(family,index,n,p,f,nullptr,std::move(census));}
  VkResult r;{static argent::FrameTiming::Totals driver;argent::FrameTiming timing("gameQueueSubmitDriver",driver);r=s->proc<PFN_vkQueueSubmit>("vkQueueSubmit")(q,n,p,f);}
+ // Completion marker: an empty fence-only batch on the same queue (diagnostic only).
+ if(r==VK_SUCCESS&&traceSerial&&s->game&&argent::gpuProbe()){
+  argent::fencetrace::DoneFns fns{s->device,s->proc<PFN_vkCreateFence>("vkCreateFence"),s->proc<PFN_vkWaitForFences>("vkWaitForFences"),s->proc<PFN_vkGetFenceStatus>("vkGetFenceStatus"),s->proc<PFN_vkResetFences>("vkResetFences")};
+  if(fns.create&&fns.wait&&fns.status&&fns.reset){const auto marker=argent::fencetrace::doneFence(fns);
+   if(marker){if(probeReader)argent::fencetrace::doneAttach(traceSerial,std::move(probeReader));probeReader=nullptr;
+    const bool ok=s->proc<PFN_vkQueueSubmit>("vkQueueSubmit")(q,0,nullptr,marker)==VK_SUCCESS;argent::fencetrace::doneSubmitted(marker,traceSerial,ok);if(!ok)argent::fencetrace::doneDetach(traceSerial);}}
+ }
+ // No completion marker: release the probe pools (no readback).
+ if(probeReader)probeReader(false,1e9);
+ if(r==VK_SUCCESS&&f&&argent::fencetrace::on()){
+  uint32_t family=UINT32_MAX;{std::lock_guard<std::recursive_mutex> lock(stateMutex);auto it=s->queues.find(q);if(it!=s->queues.end())family=it->second.family;}
+  uint32_t waits{},commands{},signals{};bool acquireWait{};for(uint32_t i=0;i<n;++i){waits+=p[i].waitSemaphoreCount;commands+=p[i].commandBufferCount;signals+=p[i].signalSemaphoreCount;
+   for(uint32_t w=0;w<p[i].waitSemaphoreCount;++w)if(argent::fencetrace::isAcquireSemaphore(p[i].pWaitSemaphores[w]))acquireWait=true;}
+  argent::fencetrace::submitted(f,family,waits,commands,signals,acquireWait);
+ }
  if(r==VK_SUCCESS&&s->sfs)for(uint32_t i=0;i<n;++i)argent::sfs::waterCaptureSubmitted(s->device,q,p[i].commandBufferCount,p[i].pCommandBuffers);
  if(r==VK_SUCCESS&&s->sfs&&argent::perf::enabled())for(uint32_t i=0;i<n;++i)argent::sfs::performanceSubmitted(s->device,q,p[i].commandBufferCount,p[i].pCommandBuffers);
  if(r==VK_SUCCESS&&s->game&&s->camera.gpuProbePending()){
@@ -647,9 +719,35 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue q,uint32_t n,const VkSubmit
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue q,uint32_t n,const VkSubmitInfo2* p,VkFence f){auto s=deviceOf(key(q));std::unique_lock<std::recursive_mutex> lock(*s->queueMutex);if(s->game&&s->sfs&&argent::fg::requested()){auto pose=argent::sfs::submissionPose(s->device);for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<p[i].commandBufferInfoCount;++j){auto cb=p[i].pCommandBufferInfos[j].commandBuffer;argent::fg::submitting(q,1,&cb,&pose);}}const auto result=s->proc<PFN_vkQueueSubmit2>("vkQueueSubmit2")(q,n,p,f);if(result==VK_SUCCESS&&s->sfs)for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<p[i].commandBufferInfoCount;++j){const auto cb=p[i].pCommandBufferInfos[j].commandBuffer;argent::sfs::waterCaptureSubmitted(s->device,q,1,&cb);if(argent::perf::enabled())argent::sfs::performanceSubmitted(s->device,q,1,&cb);}lock.unlock();if(result!=VK_SUCCESS&&s->game)argent::fg::submissionFailed(q);return result;}
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2KHR(VkQueue q,uint32_t n,const VkSubmitInfo2* p,VkFence f){auto s=deviceOf(key(q));std::unique_lock<std::recursive_mutex> lock(*s->queueMutex);if(s->game&&s->sfs&&argent::fg::requested()){auto pose=argent::sfs::submissionPose(s->device);for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<p[i].commandBufferInfoCount;++j){auto cb=p[i].pCommandBufferInfos[j].commandBuffer;argent::fg::submitting(q,1,&cb,&pose);}}const auto result=s->proc<PFN_vkQueueSubmit2KHR>("vkQueueSubmit2KHR")(q,n,p,f);if(result==VK_SUCCESS&&s->sfs)for(uint32_t i=0;i<n;++i)for(uint32_t j=0;j<p[i].commandBufferInfoCount;++j){const auto cb=p[i].pCommandBufferInfos[j].commandBuffer;argent::sfs::waterCaptureSubmitted(s->device,q,1,&cb);if(argent::perf::enabled())argent::sfs::performanceSubmitted(s->device,q,1,&cb);}lock.unlock();if(result!=VK_SUCCESS&&s->game)argent::fg::submissionFailed(q);return result;}
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue q){auto s=deviceOf(key(q));std::lock_guard<std::recursive_mutex> lock(*s->queueMutex);return s->proc<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(q);}
+// The game binds sparse memory on its graphics/transfer queues; serialize with the
+// layer's own submits (same external-sync rule as vkQueueSubmit) and count the work.
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue q,uint32_t n,const VkBindSparseInfo* p,VkFence f){
+ auto s=deviceOf(key(q));const auto start=std::chrono::steady_clock::now();VkResult r;
+ {std::lock_guard<std::recursive_mutex> lock(*s->queueMutex);r=s->proc<PFN_vkQueueBindSparse>("vkQueueBindSparse")(q,n,p,f);}
+ const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+ uint64_t binds{},unbinds{};
+ for(uint32_t i=0;i<n;++i){
+  for(uint32_t j=0;j<p[i].bufferBindCount;++j)for(uint32_t k=0;k<p[i].pBufferBinds[j].bindCount;++k)(p[i].pBufferBinds[j].pBinds[k].memory?binds:unbinds)++;
+  for(uint32_t j=0;j<p[i].imageOpaqueBindCount;++j)for(uint32_t k=0;k<p[i].pImageOpaqueBinds[j].bindCount;++k)(p[i].pImageOpaqueBinds[j].pBinds[k].memory?binds:unbinds)++;
+  for(uint32_t j=0;j<p[i].imageBindCount;++j)for(uint32_t k=0;k<p[i].pImageBinds[j].bindCount;++k)(p[i].pImageBinds[j].pBinds[k].memory?binds:unbinds)++;
+ }
+ static std::mutex m;static uint64_t calls{},total{},bound{},freed{};static double sum{},max{};static auto last=std::chrono::steady_clock::now();
+ std::lock_guard<std::mutex> lock(m);++calls;++total;bound+=binds;freed+=unbinds;sum+=ms;if(ms>max)max=ms;
+ const auto now=std::chrono::steady_clock::now();
+ if(now-last>=std::chrono::seconds(1)){
+  if(total<=50||argent::extendedLogging()){
+   uint32_t family=UINT32_MAX;{std::lock_guard<std::recursive_mutex> state(stateMutex);auto it=s->queues.find(q);if(it!=s->queues.end())family=it->second.family;}
+   argent::log("BIND_SPARSE calls="+std::to_string(calls)+" binds="+std::to_string(bound)+" unbinds="+std::to_string(freed)+" cpuMs="+std::to_string(sum)+" maxMs="+std::to_string(max)+" lastFamily="+std::to_string(family)+" total="+std::to_string(total));
+  }
+  calls=bound=freed=0;sum=max=0;last=now;
+ }
+ return r;
+}
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice d,uint32_t n,const VkFence* fences,VkBool32 all,uint64_t timeout){
  auto s=deviceOf(key(d));static argent::FrameTiming::Totals t;argent::FrameTiming timing("gameWaitForFences",t);
+ const auto traceStart=argent::fencetrace::on()?argent::fencetrace::nowNs():0;
  const auto result=s->proc<PFN_vkWaitForFences>("vkWaitForFences")(d,n,fences,all,timeout);
+ if(traceStart)argent::fencetrace::waited(traceStart,n,fences,all,timeout,result);
  static std::atomic<bool> reported{};if(result==VK_ERROR_DEVICE_LOST&&!reported.exchange(true)){
   argent::log("GAME_DEVICE_LOST vkWaitForFences");std::vector<VkQueue> queues;{std::lock_guard<std::recursive_mutex> lock(stateMutex);for(const auto& q:s->queues)queues.push_back(q.first);}
   if(s->sfs)for(auto q:queues)argent::sfs::reportGpuCheckpoints(d,q);
@@ -686,7 +784,7 @@ PFN_vkVoidFunction intercept(const char* n){
 #define HOOK(name) if(!strcmp(n,#name))return reinterpret_cast<PFN_vkVoidFunction>(name)
     HOOK(vkGetInstanceProcAddr);HOOK(vkGetDeviceProcAddr);HOOK(vkCreateInstance);HOOK(vkDestroyInstance);HOOK(vkCreateDevice);HOOK(vkDestroyDevice);
     HOOK(vkGetSwapchainImagesKHR);HOOK(vkAcquireNextImageKHR);HOOK(vkAcquireNextImage2KHR);HOOK(vkGetDeviceQueue);HOOK(vkGetDeviceQueue2);HOOK(vkCreateSwapchainKHR);HOOK(vkDestroySwapchainKHR);HOOK(vkQueuePresentKHR);
-    HOOK(vkQueueSubmit);HOOK(vkQueueSubmit2);HOOK(vkQueueSubmit2KHR);HOOK(vkQueueWaitIdle);
+    HOOK(vkQueueSubmit);HOOK(vkQueueSubmit2);HOOK(vkQueueSubmit2KHR);HOOK(vkQueueWaitIdle);HOOK(vkQueueBindSparse);
     HOOK(vkWaitForFences);HOOK(vkWaitSemaphores);HOOK(vkWaitSemaphoresKHR);HOOK(vkDeviceWaitIdle);
     HOOK(vkCreateShaderModule);HOOK(vkDestroyShaderModule);HOOK(vkCreateGraphicsPipelines);HOOK(vkCreateComputePipelines);
     HOOK(vkCreateDescriptorSetLayout);HOOK(vkCreatePipelineLayout);HOOK(vkDestroyPipelineLayout);HOOK(vkCreateRenderPass);

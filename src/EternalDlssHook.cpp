@@ -4,6 +4,7 @@
 #include "EternalDlssAbi.h"
 #include "EternalCameraHook.h"
 #include "sfs/NativeSfs.h"
+#include "sfs/GazeVrs.h"
 #include "QuadRuntime.h"
 #include "BuildFeatures.h"
 #include "framegen/FrameGeneration.h"
@@ -23,7 +24,8 @@ constexpr Result success=1;
 using Create=Result(__fastcall*)(VkCommandBuffer,uint32_t,void*,void**);
 using Release=Result(__fastcall*)(void*);
 using Evaluate=Result(__fastcall*)(VkCommandBuffer,void*,void*,const Parameters*);
-Create createOriginal{};Release releaseOriginal{};Evaluate evaluateOriginal{};
+using Optimal=uint64_t(__fastcall*)(const uint32_t*,uint32_t*);
+Create createOriginal{};Release releaseOriginal{};Evaluate evaluateOriginal{};Optimal optimalOriginal{};
 struct Pair {void* right{};uint64_t serial{},tick{},samples{},windowSamples{},cpuNs{},maxNs{};bool quad{},seen{},stereoQuad{};};
 std::mutex mutex;
 std::unordered_map<void*,Pair> pairs;
@@ -35,8 +37,21 @@ void fallback(const char* reason){
     wchar_t path[32768]{};auto n=GetEnvironmentVariableW(L"ARGENT_LOG",path,32768);
     if(n&&n<32768)std::ofstream(std::filesystem::path(path).parent_path()/"aa-mode.request")<<0;
 }
+bool dlaaRequested(){char v[8]{};return GetEnvironmentVariableA("ARGENT_DLAA",v,8)==1&&v[0]=='1';}
+// Engine DLSS size query (r_dlssQuality -> NGX optimal settings). Output struct:
+// [0,1] dynamic min, [2,3] dynamic max, [4,5] optimal render size, [6,7] output size.
+// DLAA: render at the output size, so DLSS only anti-aliases.
+uint64_t __fastcall optimal(const uint32_t* size,uint32_t* out){
+    const auto r=optimalOriginal(size,out);
+    if(size&&out&&size[0]&&size[1]){
+        for(int k=0;k<6;k+=2){out[k]=size[0];out[k+1]=size[1];}
+        static std::atomic<bool> logged{};if(!logged.exchange(true))log("DLSS_DLAA render="+std::to_string(size[0])+"x"+std::to_string(size[1])+" (input = output)");
+    }
+    return r;
+}
 Result __fastcall create(VkCommandBuffer command,uint32_t feature,void* params,void** output){
     const auto left=createOriginal(command,feature,params,output);
+    if(feature==1&&left!=success){char b[96];sprintf_s(b,"DLSS_STEREO engine feature creation failed result=0x%08X",unsigned(left));log(b);}
     if(feature!=1||left!=success||!output||!*output)return left;
     void* right{};const auto result=createOriginal(command,feature,params,&right);
     if(result!=success||!right||right==*output){fallback("independent feature creation failed");return left;}
@@ -61,11 +76,15 @@ Result __fastcall evaluate(VkCommandBuffer command,void* handle,void* nativePara
     const auto tick=GetTickCount64();
     const bool reset=!pair.seen||pair.quad!=pose.quadView||pair.stereoQuad!=pose.stereoQuad||pose.recenterRequested||tick-pair.tick>250||pose.serial<pair.serial||pose.serial>pair.serial+1;
     if(reset)for(auto& eye:eyes)eye.params.set<int>(0x38,1);
+    sfs::GazeVrs::instance().content({eyes[0].resources[1].width,eyes[0].resources[1].height},{input->get<uint32_t>(0x30),input->get<uint32_t>(0x34)});
     fg::capture(command,eyes,pose);
     if(fg::requested())sfs::restoreComputeBindings(command);
     const auto left=evaluateOriginal(command,handle,nativeParams,&eyes[0].params);
     const auto right=left==success?evaluateOriginal(command,pair.right,nativeParams,&eyes[1].params):left;
     if(left!=success||right!=success){fg::cancelCapture(pose.serial);fallback("native evaluation failed");return left!=success?left:right;}
+    // CAS on each eye's output (sfs/DlssSharpen.h, ported from BO3), then the
+    // compute bindings put back as they stood after NGX.
+    sfs::dlssSharpen(command,eyes);
     stereoEvaluated.store(true,std::memory_order_release);
     pair.seen=true;pair.serial=pose.serial;pair.quad=pose.quadView;pair.stereoQuad=pose.stereoQuad;pair.tick=tick;
     if(!timing){if(++pair.samples==1)log("DLSS_STEREO evaluated eyes=2 timing=off");return success;}
@@ -100,6 +119,13 @@ bool install() noexcept {try{
     if(created!=3){while(created)MH_RemoveHook(targets[--created]);fallback("hook creation failed");return false;}
     for(auto target:targets)MH_QueueEnableHook(target);
     if(MH_ApplyQueued()!=MH_OK){for(auto target:targets){MH_DisableHook(target);MH_RemoveHook(target);}fallback("hook activation failed");return false;}
+    if(dlaaRequested()){
+        const uint8_t optimalBytes[]={0x48,0x89,0x5c,0x24,0x10,0x48,0x89,0x6c,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xec,0x20};
+        auto target=reinterpret_cast<void*>(base+build::rva(0x1cc5d40));
+        if(std::memcmp(target,optimalBytes,sizeof(optimalBytes)))log("DLSS_DLAA refused: size query signature mismatch");
+        else if(MH_CreateHook(target,reinterpret_cast<void*>(&optimal),reinterpret_cast<void**>(&optimalOriginal))!=MH_OK||MH_EnableHook(target)!=MH_OK)log("DLSS_DLAA refused: hook failed");
+        else log("DLSS_DLAA armed: DLSS renders at output resolution");
+    }
     installed=true;log(std::string("DLSS_STEREO installed: dual histories, cached single-layer views, no image copies; build=")+(build::microsoftStore?"microsoft-store":"steam"));return true;
 }catch(...){fallback("installation exception");return false;}}
 }

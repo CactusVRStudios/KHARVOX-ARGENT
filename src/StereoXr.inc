@@ -17,6 +17,79 @@ bool earlyStereoReleaseRequested(uint64_t serial){
     }
     return early;
 }
+// ARGENT_DEFER_COPY_FENCE=0 restores the in-present copy fence wait.
+bool deferCopyFenceEnabled(){
+    static const bool enabled=[]{
+        char value[8]{};const auto n=GetEnvironmentVariableA("ARGENT_DEFER_COPY_FENCE",value,sizeof(value));
+        const bool on=!(n==1&&value[0]=='0');
+        log(std::string("XR_COPY_FENCE deferred=")+(on?"1":"0")+" switch=ARGENT_DEFER_COPY_FENCE");
+        return on;
+    }();
+    return enabled;
+}
+// The queue the current game present retires its source slot on. Deferral
+// relies on that retire fence covering the copy, so it must be boundQueue.
+VkQueue stereoPresentQueue{};
+// The copy submitted by the previous present, when its fence wait was
+// deferred. Everything here stays owned until the fence is verified.
+struct DeferredStereoCopy {
+    kharvox::DeferredCopyCompletion completion;
+    std::unique_ptr<kharvox::GameImageLifetime::Use> gameImages; // borrowed hand depth
+    std::array<uint32_t,2> targets{};
+    uint64_t serial{};bool quad{};
+};
+DeferredStereoCopy deferredCopy;
+// Work that needs the copy fence to have signalled: hand framebuffer/depth
+// slot reuse, query reads and the eye image layout bookkeeping.
+void retireStereoCopy(uint64_t serial,bool quad,const std::array<uint32_t,2>& targets,double fenceWaitMs){
+    handRenderer.finishSceneIntegratedFrame();
+    if(diagnosticCopyTiming.recorded){
+        std::array<uint64_t,4> ticks{};
+        if(diagnosticCopyTiming.read(ticks))log("PERF_GPU_XR serial="+std::to_string(serial)+" context="+(quad?"quad":"world")+
+            " queue="+std::to_string(reinterpret_cast<uint64_t>(boundQueue))+" startTick="+std::to_string(ticks[0])+" endTick="+std::to_string(ticks[3])+
+            " barriersMs="+std::to_string(diagnosticCopyTiming.ms(ticks[0],ticks[1]))+" copyFsrMs="+std::to_string(diagnosticCopyTiming.ms(ticks[1],ticks[2]))+
+            " handsMs="+std::to_string(diagnosticCopyTiming.ms(ticks[2],ticks[3]))+" totalMs="+std::to_string(diagnosticCopyTiming.ms(ticks[0],ticks[3]))+
+            " fsr="+std::to_string(fsr1.active()&&!quad)+" fenceWaitMs="+std::to_string(fenceWaitMs));
+        else log("PERF_GPU_XR_UNAVAILABLE serial="+std::to_string(serial));
+    }
+    for(unsigned e=0;e<2;++e)if(targets[e]<stereoEyes[e].initialized.size())stereoEyes[e].initialized[targets[e]]=true;
+    // Read only after the existing fence. Profiling adds no wait or queue
+    // submission; this interval includes copy barriers and optional FSR.
+    double gpuMs{};if(copyTiming.completed(gpuMs)){
+        struct Totals{uint32_t samples{};double sum{},maximum{};};static Totals totals[2];
+        auto& t=totals[quad?0:1];t.sum+=gpuMs;t.maximum=(std::max)(t.maximum,gpuMs);
+        if(++t.samples>=(copyTimingStride==1?120u:16u)){
+            log("FRAME_GPU section=xrStereoCopy samples="+std::to_string(t.samples)+" meanMs="+std::to_string(t.sum/t.samples)+" maxMs="+std::to_string(t.maximum)+" context="+(quad?"quad":"world"));t={};
+        }
+    }
+}
+// Throws on fence failure, after the resources have been retired anyway.
+void drainDeferredStereoCopy(){
+    std::lock_guard<std::recursive_mutex> guard(mutex);
+    if(!deferredCopy.completion.pending())return;
+    double waitMs{};
+    deferredCopy.completion.drain([&]{
+        static FrameTiming::Totals t;FrameTiming timing("deferredCopyFence",t);
+        const auto start=std::chrono::steady_clock::now();
+        const auto result=VK(vkWaitForFences)(device.device,1,&fence,VK_TRUE,UINT64_MAX);
+        waitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        if(result==VK_ERROR_DEVICE_LOST)sfs::reportGpuCheckpoints(device.device,boundQueue);
+        checkVk(result,"wait deferred stereo copy");
+    },[&](bool waitFailed){
+        if(waitFailed){std::lock_guard<std::recursive_mutex> queueGuard(*device.queueMutex);VK(vkQueueWaitIdle)(boundQueue);}
+        // Release the depth borrow first: a retirement may be waiting on it.
+        deferredCopy.gameImages.reset();
+        retireStereoCopy(deferredCopy.serial,deferredCopy.quad,deferredCopy.targets,waitMs);
+    });
+}
+// For users outside a present: swapchain/session teardown, the quad path and
+// game image retirement. Never throws.
+void flushDeferredStereoCopy(){
+    std::lock_guard<std::recursive_mutex> guard(mutex);
+    try{drainDeferredStereoCopy();}
+    catch(const std::exception& e){log(std::string("STEREO_DEFERRED_COPY_FAILED ")+e.what());failed=true;}
+    catch(...){log("STEREO_DEFERRED_COPY_FAILED");failed=true;}
+}
 double beginPreparedStereo(Device& d){
     if(!stereoPending.waited)return 0;
     const bool steam=kharvox::isSteamBackedOpenXRRuntime(runtimeKind);
@@ -137,6 +210,8 @@ bool beginStereoImpl(Device& d,const Source& source,sfs::FramePose& pose,XrPosef
         constexpr auto headValid=XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_POSITION_VALID_BIT;
         if((location.locationFlags&headValid)!=headValid){menuReadiness.trackedSince=0;cancelStereoImpl();return false;}
         head=location.pose;next.predictedHead=head;next.quadView=quadView;
+        if(gaze::vrsRequested()){XrVector3f direction{};const bool tracked=controllerActions.gazeDirection(localSpace,realTime,direction);
+            gaze::publish(next.views.data(),tracked?direction:gaze::forward(head.orientation),tracked);sfs::GazeVrs::instance().gazeChanged();}
         camera::updateHeadsetFov(head,next.views.data(),2);
         if(referenceChangeTime)menuReadiness.referenceChanged(referenceChangeTime);
         if(referenceChangeTime&&state.predictedDisplayTime>=referenceChangeTime){next.recenterRequested=true;referenceChangeTime=0;menuAnchor={};}
@@ -258,11 +333,15 @@ void stageStereoEndpoint(Device d,sfs::StereoFrame pair,
 bool presentStereoImpl(Device& d,const sfs::StereoFrame& pair,uint32_t waitCount,const VkSemaphore* waits,const StereoMirror& mirror,const EndpointTiming* deferredEndpoint=nullptr){
     std::lock_guard<std::recursive_mutex> guard(mutex);
     // KHARVOX keeps borrowed game depth alive through submission and its fence.
-    kharvox::GameImageLifetime::Use gameImages(kharvox::gameImageLifetime());
+    // A deferred fence takes this borrow with it until the next drain.
+    auto gameImages=std::make_unique<kharvox::GameImageLifetime::Use>(kharvox::gameImageLifetime());
     bool consumed=false,submitted=false,complete=false;
     std::array<uint32_t,2> targets{};
     std::array<bool,2> acquired{},waited{};
     try{
+        // The previous copy's command buffer, fence, hand framebuffers and
+        // queries are all reused below.
+        drainDeferredStereoCopy();
         if(stereoPending.waited&&!deferredEndpoint)framegenBeginCallMs=beginPreparedStereo(d);
         if(failed||(!stereoPending.begun&&!(deferredEndpoint&&stereoPending.waited)))return false;
         if(boundDevice!=d.device||swapchainLayers!=2||!stereoEyes[0].handle||!stereoEyes[1].handle||
@@ -272,6 +351,8 @@ bool presentStereoImpl(Device& d,const sfs::StereoFrame& pair,uint32_t waitCount
         const bool earlyRelease=!deferredEndpoint&&!mirror&&!externalFramegen&&kharvox::sfsEarlyXrRelease(earlyStereoReleaseRequested(pair.generation),runtimeKind,
             sfs::sourceRingActive(d.device),boundQueue==d.graphicsQueue&&boundDevice==d.device,
             fence!=VK_NULL_HANDLE,bool(d.queueMutex));
+        const bool deferFence=kharvox::sfsDeferredCopyFence(earlyRelease,deferCopyFenceEnabled(),
+            stereoPresentQueue==boundQueue,fg::requested());
         const bool measure=extendedLogging();
         using ScheduleClock=std::chrono::steady_clock;
         ScheduleClock::time_point submitDone{},releaseAt{},endAt{},endDone{},completedAt{};
@@ -328,11 +409,12 @@ bool presentStereoImpl(Device& d,const sfs::StereoFrame& pair,uint32_t waitCount
         copyTiming.end(command);
         diagnosticCopyTiming.point(command,2);
         if(extendedLogging())sfs::markXrCheckpoint(d.device,command,"XR copy end");
-        recordHands(targets,pair,views,gameImages);
+        recordHands(targets,pair,views,*gameImages);
         diagnosticCopyTiming.point(command,3);
         checkVk(VK(vkEndCommandBuffer)(command),"end stereo copy");checkVk(VK(vkResetFences)(d.device,1,&fence),"reset stereo copy fence");
         std::vector<VkPipelineStageFlags> stages(waitCount,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.waitSemaphoreCount=waitCount;submit.pWaitSemaphores=waits;submit.pWaitDstStageMask=stages.data();submit.commandBufferCount=1;submit.pCommandBuffers=&command;
+        fencetrace::record(boundFamily,d.graphicsIndex,1,&submit,fence,"ArgentXrCopy");
         {std::lock_guard<std::recursive_mutex> queueGuard(*d.queueMutex);checkVk(VK(vkQueueSubmit)(boundQueue,1,&submit,fence),"submit stereo copy");}
         consumed=submitted=true;
         if(measure)submitDone=ScheduleClock::now();
@@ -342,43 +424,36 @@ bool presentStereoImpl(Device& d,const sfs::StereoFrame& pair,uint32_t waitCount
          if(result==VK_ERROR_DEVICE_LOST)sfs::reportGpuCheckpoints(d.device,boundQueue);
          checkVk(result,"wait stereo copy");}complete=true;
         if(measure){completedAt=ScheduleClock::now();fenceWaitMs=std::chrono::duration<double,std::milli>(completedAt-waitStart).count();}
-        handRenderer.finishSceneIntegratedFrame();
         // Mirror the final eye while it is still acquired, including hands and laser.
         if(mirror)mirror(stereoEyes[1].images.at(targets[1]).image,extent,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        if(diagnosticCopyTiming.recorded){
-            std::array<uint64_t,4> ticks{};
-            if(diagnosticCopyTiming.read(ticks))log("PERF_GPU_XR serial="+std::to_string(pair.pose.serial)+" context="+(pair.pose.quadView?"quad":"world")+
-                " queue="+std::to_string(reinterpret_cast<uint64_t>(boundQueue))+" startTick="+std::to_string(ticks[0])+" endTick="+std::to_string(ticks[3])+
-                " barriersMs="+std::to_string(diagnosticCopyTiming.ms(ticks[0],ticks[1]))+" copyFsrMs="+std::to_string(diagnosticCopyTiming.ms(ticks[1],ticks[2]))+
-                " handsMs="+std::to_string(diagnosticCopyTiming.ms(ticks[2],ticks[3]))+" totalMs="+std::to_string(diagnosticCopyTiming.ms(ticks[0],ticks[3]))+
-                " fsr="+std::to_string(fsr1.active()&&!pair.pose.quadView)+" fenceWaitMs="+std::to_string(fenceWaitMs));
-            else log("PERF_GPU_XR_UNAVAILABLE serial="+std::to_string(pair.pose.serial));
-        }
-        for(unsigned e=0;e<2;++e)if(targets[e]<stereoEyes[e].initialized.size())stereoEyes[e].initialized[targets[e]]=true;
-        // Read only after the existing fence. Profiling adds no wait or queue
-        // submission; this interval includes copy barriers and optional FSR.
-        double gpuMs{};if(copyTiming.completed(gpuMs)){
-            struct Totals{uint32_t samples{};double sum{},maximum{};};static Totals totals[2];
-            auto& t=totals[pair.pose.quadView?0:1];t.sum+=gpuMs;t.maximum=(std::max)(t.maximum,gpuMs);
-            if(++t.samples>=(copyTimingStride==1?120u:16u)){
-                log("FRAME_GPU section=xrStereoCopy samples="+std::to_string(t.samples)+" meanMs="+std::to_string(t.sum/t.samples)+" maxMs="+std::to_string(t.maximum)+" context="+(pair.pose.quadView?"quad":"world"));t={};
-            }
-        }
+        retireStereoCopy(pair.pose.serial,pair.pose.quadView,targets,fenceWaitMs);
+        };
+        // Released images need nothing more from this present. The fence and
+        // everything it guards move to the next user (normally next present).
+        auto wait=[&]{
+            if(!deferFence){finishCopy();return;}
+            deferredCopy.gameImages=std::move(gameImages);
+            deferredCopy.targets=targets;deferredCopy.serial=pair.pose.serial;deferredCopy.quad=pair.pose.quadView;
+            kharvox::gameImageLifetime().setFlush(&flushDeferredStereoCopy);
+            deferredCopy.completion.defer();
         };
         auto publish=[&]{
             if(deferredEndpoint)stageStereoEndpoint(d,pair,views,acquired,waited,*deferredEndpoint);
             else publishStereoCopy(d,pair,views,acquired,waited,measure,releaseAt,endAt,endDone);
         };
-        kharvox::finishSfsXrSubmission(earlyRelease,finishCopy,publish);
+        kharvox::finishSfsXrSubmission(earlyRelease,wait,publish);
         if(measure&&!deferredEndpoint&&(pair.generation<=8||pair.generation%120==0)){
             const auto ms=[](auto a,auto b){return std::chrono::duration<double,std::milli>(b-a).count();};
             log("XR_SUBMIT_ORDER serial="+std::to_string(pair.generation)+" context="+(pair.pose.quadView?"quad":"world")+
                 " early="+std::to_string(earlyRelease)+" submitToReleaseMs="+std::to_string(ms(submitDone,releaseAt))+
                 " submitToEndMs="+std::to_string(ms(submitDone,endAt))+" endFrameMs="+std::to_string(ms(endAt,endDone))+
-                " submitToCompletionMs="+std::to_string(ms(submitDone,completedAt))+" fenceWaitMs="+std::to_string(fenceWaitMs)+" completionVerified=1");
+                " submitToCompletionMs="+std::to_string(deferFence?0.0:ms(submitDone,completedAt))+" fenceWaitMs="+std::to_string(fenceWaitMs)+
+                " deferredFence="+std::to_string(deferFence)+" completionVerified="+std::to_string(!deferFence));
         }
     }catch(const std::exception& error){
         log(std::string("STEREO_PRESENT_FAILED ")+error.what());
+        // A copy deferred by this present is retired here, not by a later one.
+        if(submitted&&!complete&&deferredCopy.completion.pending()){flushDeferredStereoCopy();complete=!failed;}
         if(!submitted)fsr1.discardRecordedFrame();
         if(submitted&&!complete){std::lock_guard<std::recursive_mutex> queueGuard(*d.queueMutex);complete=VK(vkQueueWaitIdle)(boundQueue)==VK_SUCCESS;}
         if(!submitted||complete)handRenderer.finishSceneIntegratedFrame();
@@ -420,9 +495,10 @@ void noteFramegenCadence(bool generated,double generationMs,double endpointWaitM
     start=now;real=extra=0;beginWait=endWait=generation=beginCall=endBeginCall=0;
 }
 }
-bool presentStereoFrame(Device& d,const sfs::StereoFrame& pair,uint32_t n,const VkSemaphore* waits,const StereoMirror& mirror){
+bool presentStereoFrame(Device& d,const sfs::StereoFrame& pair,uint32_t n,const VkSemaphore* waits,const StereoMirror& mirror,VkQueue presentQueue){
     auto present=[&]{
         std::lock_guard<std::recursive_mutex> guard(mutex);
+        stereoPresentQueue=presentQueue;
         if((!stereoPending.begun&&!stereoPending.waited)||!validStereoPair(pair,stereoPending.pose,sourceExtent,format))return presentStereoImpl(d,pair,n,waits,mirror);
         bool consumed=false;sfs::StereoFrame generated;
         const auto generationStart=std::chrono::steady_clock::now();

@@ -107,6 +107,35 @@ void __fastcall waterMove(void* object,void* context){
  static std::atomic<uint64_t> updates{};
  if(extendedLogging()&&updates.fetch_add(1)%120==0)log("ETERNAL_SWIMMING active=1 headZ="+std::to_string(head[2])+" forwardZ="+std::to_string(replacement[2])+" rightZ="+std::to_string(replacement[5])+" restore=1");
 }
+// Pit falls: idTrigger_Teleporter_Fade fades the player out, teleports them to a ledge and calls
+// idPlayer::Damage(victim, inflictor=trigger, attacker=trigger, decl+0x90, 1.0, dir, 0); the return
+// value is unused there. Dropping that one call (returning 0, the native "rejected" value) keeps the
+// fade and teleport but removes the penalty. Every other damage source goes to the native function.
+using PlayerDamage=float(__fastcall*)(void*,void*,void*,const void*,float,const float*,void*);
+PlayerDamage originalPlayerDamage{};
+uintptr_t fadeTeleporterVtable{};
+std::string rttiName(uintptr_t object){
+ const uintptr_t vtable=ptr(object),locator=vtable?ptr(vtable-8):0;unsigned typeRva{};char name[96]{};
+ if(!locator||!read(locator+0xc,&typeRva,sizeof(typeRva))||!typeRva||!read(uintptr_t(image)+typeRva+0x10,name,sizeof(name)-1))return "?";
+ return name;
+}
+std::string vtableRva(uintptr_t object){
+ const uintptr_t vtable=ptr(object);char text[24]{};
+ std::snprintf(text,sizeof(text),"0x%llx",static_cast<unsigned long long>(vtable>uintptr_t(image)?vtable-uintptr_t(image):vtable));return text;
+}
+float __fastcall playerDamage(void* player,void* inflictor,void* attacker,const void* parms,float scale,const float* dir,void* extra){
+ const auto in=uintptr_t(inflictor),by=uintptr_t(attacker);
+ const bool pit=fadeTeleporterVtable&&((in&&ptr(in)==fadeTeleporterVtable)||(by&&ptr(by)==fadeTeleporterVtable));
+ if(pit){
+  static std::atomic<unsigned> reports{};
+  if(reports.fetch_add(1)<64)log("ETERNAL_PIT_DAMAGE blocked=1 inflictor="+rttiName(in)+" scale="+std::to_string(scale));
+  return 0.f;
+ }
+ // Diagnostic: environmental damage (inflictor==attacker, e.g. hurt triggers) that was let through.
+ if(in&&in==by){static std::atomic<unsigned> reports{};if(reports.fetch_add(1)<32)
+  log("ETERNAL_PIT_DAMAGE blocked=0 inflictor="+rttiName(in)+" vtable="+vtableRva(in)+" scale="+std::to_string(scale));}
+ return originalPlayerDamage(player,inflictor,attacker,parms,scale,dir,extra);
+}
 struct WallHeading {uintptr_t mechanic{};ULONGLONG tick{};camera::Basis head{};};
 thread_local WallHeading wallHeading;
 bool localWallClimb(uintptr_t mechanic){
@@ -752,6 +781,21 @@ bool install(unsigned char* verifiedImage) noexcept {try{
   waterOk=MH_EnableHook(waterTarget)==MH_OK;if(!waterOk)MH_RemoveHook(waterTarget);
  }
  log("ETERNAL_SWIMMING installed="+std::to_string(waterOk)+" scope=native-water-move pitch=HMD yaw=existing-input");
+ {
+  // idPlayer::Damage prologue (Steam): push rbp..r15; lea rbp,[rsp-0x1698]; mov eax,0x1798
+  constexpr unsigned char damageBytes[]={0x40,0x55,0x53,0x56,0x57,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,
+                                         0x48,0x8d,0xac,0x24,0x68,0xe9,0xff,0xff,0xb8,0x98,0x17,0,0};
+  char env[8]{};const bool disabled=GetEnvironmentVariableA("ARGENT_PIT_DAMAGE",env,sizeof(env))&&env[0]=='1';
+  const auto damageRva=build::rva(0x13d5d30),fadeRva=build::rva(0x2c959b0);bool pitOk=false;
+  if(!disabled&&damageRva&&fadeRva&&!std::memcmp(image+damageRva,damageBytes,sizeof(damageBytes))){
+   fadeTeleporterVtable=uintptr_t(image)+fadeRva;
+   if(rttiName(uintptr_t(&fadeTeleporterVtable)).find("idTrigger_Teleporter_Fade")==std::string::npos)fadeTeleporterVtable=0;
+   else if(MH_CreateHook(image+damageRva,reinterpret_cast<void*>(&playerDamage),reinterpret_cast<void**>(&originalPlayerDamage))==MH_OK){
+    pitOk=MH_EnableHook(image+damageRva)==MH_OK;if(!pitOk)MH_RemoveHook(image+damageRva);
+   }
+  }
+  log("ETERNAL_PIT installed="+std::to_string(pitOk)+" disabled="+std::to_string(disabled)+" target=idPlayer::Damage filter=idTrigger_Teleporter_Fade");
+ }
  log("ETERNAL_PLAYER arms=authored-camera-only projection=world-xy movement=head-relative");
  if(MH_CreateHook(image+build::rva(0x13bc530),reinterpret_cast<void*>(&argentWallGateBridge),&argentWallGateResume)!=MH_OK||
     MH_CreateHook(image+build::rva(0x13b98f8),reinterpret_cast<void*>(&argentWallImpulseBridge),&argentWallImpulseResume)!=MH_OK)return false;

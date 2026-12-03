@@ -25,8 +25,8 @@ inline std::string tutorialBindingLabel(std::string_view action,TutorialBindingL
  if(action=="_quick0"||action=="_nextQuickItem")return support+"Grip";
  if(action=="_bfg")return face(!full,false);
  if(action=="_reload")return face(!full,true);
- if(action=="_jump")return face(full,true);
- if(action=="_dash")return face(full,false);
+ if(action=="_jump")return face(full,false);
+ if(action=="_dash")return face(full,true);
  if(action=="_crucible")return turn+"Stick up";
  if(action=="_changeWeapon")return turn+"Stick down";
  if(action=="_inventory")return support+"Stick click (hold)";

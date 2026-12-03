@@ -10,9 +10,33 @@ using namespace kharvox;
 int main(){
  for(auto runtime:{OpenXRRuntimeKind::VirtualDesktop,OpenXRRuntimeKind::SteamVR,
      OpenXRRuntimeKind::VDXR4Steam,OpenXRRuntimeKind::MetaOculus,OpenXRRuntimeKind::Unknown}){
+  // VDXR, SteamVR and VDXR4Steam all consume on the bound session queue.
+  const bool supported=runtime==OpenXRRuntimeKind::VirtualDesktop||runtime==OpenXRRuntimeKind::SteamVR||runtime==OpenXRRuntimeKind::VDXR4Steam;
   for(unsigned bits=0;bits<32;++bits)
    assert(sfsEarlyXrRelease(bits&1,runtime,bits&2,bits&4,bits&8,bits&16)
-       ==(runtime==OpenXRRuntimeKind::VirtualDesktop&&bits==31));
+       ==(supported&&bits==31));
+ }
+ // Deferral needs early release, the switch, a source retire that shares the
+ // copy queue, and no frame generation.
+ for(unsigned bits=0;bits<16;++bits)
+  assert(sfsDeferredCopyFence(bits&1,bits&2,bits&4,bits&8)==(bits==7));
+ {
+  DeferredCopyCompletion copy;int waits=0,retires=0;bool lastFailed=true;
+  auto wait=[&]{++waits;};auto retire=[&](bool failed){++retires;lastFailed=failed;};
+  // Nothing pending: neither the fence nor the resources are touched.
+  copy.drain(wait,retire);assert(!copy.pending()&&waits==0&&retires==0);
+  copy.defer();assert(copy.pending());
+  copy.drain(wait,retire);assert(!copy.pending()&&waits==1&&retires==1&&!lastFailed);
+  // Every later user drains again; a retired copy is never retired twice.
+  copy.drain(wait,retire);assert(waits==1&&retires==1);
+  // A failed fence still retires resources once, then reports the failure.
+  copy.defer();bool threw=false;
+  try{copy.drain([&]{++waits;throw std::runtime_error("fence failed");},retire);}catch(const std::runtime_error&){threw=true;}
+  assert(threw&&!copy.pending()&&waits==2&&retires==2&&lastFailed);
+  // Re-entrant drain from inside wait (e.g. a retirement callback) is a no-op.
+  copy.defer();
+  copy.drain([&]{++waits;copy.drain(wait,retire);},retire);
+  assert(!copy.pending()&&waits==3&&retires==3);
  }
  for(bool early:{false,true}){
   // Simulated runtime observes whether the CPU has already drained the GPU.

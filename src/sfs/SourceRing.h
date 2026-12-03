@@ -1,6 +1,7 @@
 #pragma once
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -15,8 +16,21 @@ namespace kharvox::sfs {
 // the driver. OpenXR consumes these on the same device; no D3D import is needed.
 class SourceRing {
     struct Slot { VkImage image{}; VkDeviceMemory memory{}; VkFence retired{}; bool acquired{},pending{}; };
-    struct Chain { std::array<Slot,5> slots{}; uint32_t count{},cursor{}; bool retired{}; };
+    struct Chain { std::array<Slot,5> slots{}; uint32_t count{},cursor{},lastPresented{UINT32_MAX}; bool retired{}; };
     VkDevice device_{}; VkQueue queue_{}; VkPhysicalDeviceMemoryProperties memory_{};
+    // Private queue for acquire signals. An empty signal batch on queue_ (the
+    // game/XR graphics queue) only fires after everything queued ahead of it:
+    // the previous frame's graphics work, the XR copy and the runtime's own
+    // xrEndFrame submits. The game's frame-end submit waits on that semaphore,
+    // so one late hand-off held the next frame and the next (CPU fence waits of
+    // 16-19 ms inside acquire->present). A queue with nothing ahead of the
+    // signal fires it at once. The only slot whose previous contents can still
+    // be read by an in-flight XR copy is the last presented one (one deferred
+    // copy at most); that slot keeps the ordered signal on queue_.
+    VkQueue signalQueue_{};
+public:
+    std::atomic<uint64_t> fastSignals{},orderedSignals{};
+private:
     void (*lockQueue_)(){}; void (*unlockQueue_)(){};
     std::mutex mutex_; std::condition_variable available_;
     // mutex_ is held across fence waits and queue submits in acquire()/present().
@@ -65,6 +79,7 @@ public:
         return true;
     }
 #undef SOURCE_FUNCTIONS
+    void setSignalQueue(VkQueue queue){std::lock_guard<std::mutex> lock(mutex_);signalQueue_=queue;}
     bool owns(VkSwapchainKHR handle) {std::lock_guard<std::mutex> lock(mutex_);return chains_.count(handle)!=0;}
     bool ownsImage(VkImage image) {
         if(!image)return false;
@@ -136,8 +151,10 @@ public:
         }
         // Even a virtual acquire MUST signal the application's synchronization.
         VkSubmitInfo signal{VK_STRUCTURE_TYPE_SUBMIT_INFO};signal.signalSemaphoreCount=semaphore?1:0;signal.pSignalSemaphores=semaphore?&semaphore:nullptr;
-        const auto result=submit(queue_,signal,fence);
+        const bool fast=signalQueue_&&selected!=chain.lastPresented;
+        const auto result=submit(fast?signalQueue_:queue_,signal,fence);
         if(result!=VK_SUCCESS)return result;
+        (fast?fastSignals:orderedSignals).fetch_add(1,std::memory_order_relaxed);
         slot.acquired=true;chain.cursor=(selected+1)%chain.count;*index=selected;return VK_SUCCESS;
     }
     VkResult present(VkQueue queue,const VkPresentInfoKHR& info,bool waitsConsumed) {
@@ -152,7 +169,7 @@ public:
         std::vector<VkPipelineStageFlags> stages(waitsConsumed?0:info.waitSemaphoreCount,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         VkSubmitInfo retire{VK_STRUCTURE_TYPE_SUBMIT_INFO};retire.waitSemaphoreCount=uint32_t(stages.size());retire.pWaitSemaphores=stages.empty()?nullptr:info.pWaitSemaphores;retire.pWaitDstStageMask=stages.data();
         result=submit(queue,retire,slot.retired);
-        if(result==VK_SUCCESS){slot.pending=true;slot.acquired=false;available_.notify_one();}
+        if(result==VK_SUCCESS){slot.pending=true;slot.acquired=false;found->second->lastPresented=info.pImageIndices[0];available_.notify_one();}
         if(info.pResults)info.pResults[0]=result;
         return result;
     }

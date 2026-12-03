@@ -21,7 +21,7 @@ class CameraCapture {
     struct Command {VkCommandPool pool{};std::vector<Event> events;VkPipeline livePipeline{};bool liveCameraPipeline{};VkDescriptorSet liveSet{};uint32_t liveDynamic{};std::vector<std::pair<VkDescriptorSet,uint32_t>> commonCandidates;std::array<ProbeBinding,2> probeBindings;std::vector<ProbeSample> probeSamples;};
     inline static std::atomic<uint64_t> nextIdentity{1};
     const uint64_t identity=nextIdentity.fetch_add(1,std::memory_order_relaxed);
-    std::atomic<uint64_t> commandRetirement{1},layoutRetirement{1};
+    std::atomic<uint64_t> commandRetirement{1},layoutRetirement{1},pipelineRetirement{1};
     std::unordered_map<VkPipelineLayout,uint32_t> cameraDynamicIndices;
     Command& localCommand(VkCommandBuffer);
     // Vulkan callers externally synchronize recording/submission/retirement of

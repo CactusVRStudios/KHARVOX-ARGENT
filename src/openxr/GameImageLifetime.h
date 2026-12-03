@@ -1,5 +1,6 @@
 #pragma once
 #include <vulkan/vulkan.h>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
@@ -46,11 +47,18 @@ public:
         GameImageLifetime& owner_;
         std::vector<Key> keys_;
     };
+    // A borrow may outlive its present while its GPU copy is still in flight.
+    // Retirement then asks the owner to drain it, outside this lock, instead of
+    // waiting for a next frame that this thread may itself be blocking.
+    void setFlush(void(*flush)()) {flush_.store(flush,std::memory_order_release);}
     template<class Destroy> void retire(Key key,Destroy destroy) {
         if(!key.handle){destroy();return;}
         {
             std::unique_lock lock(mutex_);
             retiring_.insert(key);
+            if(users_.count(key))if(const auto flush=flush_.load(std::memory_order_acquire)){
+                lock.unlock();flush();lock.lock();
+            }
             changed_.wait(lock,[&]{return !users_.count(key);});
         }
         // No lifetime/tracker/Native lock is held across downstream teardown.
@@ -63,6 +71,7 @@ private:
     std::condition_variable changed_;
     std::map<Key,unsigned> users_;
     std::set<Key> retiring_;
+    std::atomic<void(*)()> flush_{};
 };
 inline GameImageLifetime& gameImageLifetime() {
     static GameImageLifetime lifetime;

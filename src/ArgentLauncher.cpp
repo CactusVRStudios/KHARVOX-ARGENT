@@ -78,7 +78,7 @@ enum : int {
     IdFsr, IdSmoothSpeed, IdPhysicalKill, IdKillSpeed, IdKillHands, IdAutomatic, IdSync, IdTraversal, IdShoulder,
     IdHandSmoothing, IdHandsJump, IdVirtualGunstock, IdBhaptics, IdPsvr2Triggers,
     IdExtendedLogging, IdShowHands, IdCalibrationMode, IdCalibrationProfile, IdApplyCalibration, IdCalibrationFiles, IdPivotForward, IdPivotLeft, IdPivotUp,
-    IdFramegen, IdCinematics3d, IdGpuDiagnostics, IdDisableVrIntro, IdRenderingLogging, IdCredit, IdDesktopMirror, IdMirrorResolution, IdTabBase = 200
+    IdFramegen, IdCinematics3d, IdGpuDiagnostics, IdDisableVrIntro, IdRenderingLogging, IdCredit, IdDesktopMirror, IdMirrorResolution, IdEyeVrs, IdDlaa, IdTabBase = 200
 };
 
 HWND tabButtons[7]{}, gameEdit{}, statusText{}, launchButton{};
@@ -90,7 +90,7 @@ HWND extendedLogging{},showHands{},handsJump{},handSmoothing{},calibrationMode{}
 argent::calibration::ApplyCommand calibrationApplyCommand;bool calibrationApplyWaiting{};
 HWND cinematics3d{},gpuDiagnostics{};
 HWND framegen2x{};bool framegenAvailable{};
-HWND disableVrIntro{}, renderingLogging{}, desktopMirror{}, mirrorResolution{};
+HWND disableVrIntro{}, renderingLogging{}, desktopMirror{}, mirrorResolution{}, eyeVrs{}, dlaa{};
 bool advancedTabs{};
 bool vrIntroStarted{},launchInProgress{},introCancelled{};
 DWORD introThreadId{};
@@ -497,7 +497,7 @@ HWND addCombo(HWND parent, int x, int y, int w, int h, int id,
     return c;
 }
 
-bool extraCheck(HWND h){return h==framegen2x||h==handSmoothing||h==handsJump||h==dominantHand||h==desktopMirror||h==renderingLogging||h==disableVrIntro||h==cinematics3d||h==fsr||h==physicalKill||h==virtualGunstock||h==bhaptics||h==psvr2Triggers||h==extendedLogging||h==gpuDiagnostics||h==showHands;}
+bool extraCheck(HWND h){return h==eyeVrs||h==dlaa||h==framegen2x||h==handSmoothing||h==handsJump||h==dominantHand||h==desktopMirror||h==renderingLogging||h==disableVrIntro||h==cinematics3d||h==fsr||h==physicalKill||h==virtualGunstock||h==bhaptics||h==psvr2Triggers||h==extendedLogging||h==gpuDiagnostics||h==showHands;}
 void configureGpuDiagnostics(std::map<std::wstring,std::wstring>& env,bool enabled){env[L"ARGENT_GPU_DIAGNOSTICS"]=enabled?L"1":L"0";}
 std::wstring loggingArgument(){return isChecked(extendedLogging)?L" -ExtendedLogging":L"";}
 std::map<std::string,std::string> controlsSettings() {
@@ -555,6 +555,8 @@ void saveSettings(){
     put(L"launcher",L"mirrorResolution",std::to_wstring(selected(mirrorResolution)));
     put(L"launcher",L"vrIntroStarted",vrIntroStarted?L"1":L"0");
     put(L"launcher",L"disableVrIntro",isChecked(disableVrIntro)?L"1":L"0");
+    put(L"launcher",L"eyeTrackedVrs",isChecked(eyeVrs)?L"1":L"0");
+    put(L"launcher",L"dlaa",isChecked(dlaa)?L"1":L"0");
     wchar_t scaleLabel[16]{};GetWindowTextW(renderScale,scaleLabel,16);
     put(L"launcher",L"renderScalePercent",std::to_wstring(_wtoi(scaleLabel)));
     for(const auto& setting:launcherChecks())put(L"launcher",setting.first.c_str(),isChecked(setting.second)?L"1":L"0");
@@ -610,6 +612,8 @@ void loadSettings(){
     vrIntroStarted=GetPrivateProfileIntW(L"launcher",L"vrIntroStarted",0,ini.c_str())!=0;
     setChecked(disableVrIntro,GetPrivateProfileIntW(L"launcher",L"disableVrIntro",0,ini.c_str())!=0);
     ShowWindow(disableVrIntro,vrIntroStarted?SW_SHOW:SW_HIDE);
+    setChecked(eyeVrs,GetPrivateProfileIntW(L"launcher",L"eyeTrackedVrs",1,ini.c_str())!=0);
+    setChecked(dlaa,GetPrivateProfileIntW(L"launcher",L"dlaa",0,ini.c_str())!=0);
     int scale=GetPrivateProfileIntW(L"launcher",L"renderScale",5,ini.c_str());
     int percent=GetPrivateProfileIntW(L"launcher",L"renderScalePercent",scale>=0&&scale<=5?50+scale*10:100,ini.c_str());
     SendMessageW(renderScale,CB_SETCURSEL,(std::clamp(percent,40,200)-40+2)/5,0);
@@ -809,6 +813,9 @@ void runLauncher(bool launch) {
     if(log)log<<L"Clean release: "<<cleanRelease<<L". Native TAA blocked; DLSS allowed; engine setter/readback. Extended logging: "<<isChecked(extendedLogging)<<L"; GPU crash diagnostics: "<<isChecked(gpuDiagnostics)<<L"; continuous profiling: "<<performanceDiagnostics<<L"\n";
     env[L"ARGENT_GPU_TIMING"] = L"0";
     env[L"ARGENT_DESKTOP_MIRROR"] = isChecked(desktopMirror) ? L"1" : L"0";
+    env[L"ARGENT_VRS"] = isChecked(eyeVrs) ? L"1" : L"0";
+    env[L"ARGENT_DLAA"] = isChecked(dlaa) ? L"1" : L"0";
+    if(log)log<<L"Eye-tracked VRS: "<<isChecked(eyeVrs)<<L"; DLAA: "<<isChecked(dlaa)<<L"\n";
     env[L"ARGENT_MIRROR_MAX_FPS"] = L"60";
     const int mirrorHeights[]{720,1080,1440,2160};
     const auto desktop=argent::desktopMirrorExtent(isChecked(desktopMirror),mirrorHeights[std::clamp(selected(mirrorResolution),0,3)]);
@@ -1013,7 +1020,9 @@ void createTabs(HWND hwnd) {
     renderingLogging=addCheck(tabPages[0],L"Extended Logging",24,138,330,32,IdRenderingLogging);
     desktopMirror=addCheck(tabPages[0],L"Desktop Mirror (Right Eye)",24,178,360,32,IdDesktopMirror);
     mirrorResolution=addCombo(tabPages[0],420,178,320,160,IdMirrorResolution,{L"720p (1280 x 720)",L"1080p (1920 x 1080)",L"2K / 1440p (2560 x 1440)",L"4K (3840 x 2160)"},1);
-    addLabel(tabPages[0],L"Shows one eye in the game window at up to 60 FPS. Applies on next game start.",24,216,730,24,true);
+    eyeVrs=addCheck(tabPages[0],L"Eye-tracked VRS",24,216,330,32,IdEyeVrs);
+    setChecked(eyeVrs,true);
+    dlaa=addCheck(tabPages[0],L"DLAA (DLSS at native res)",395,216,360,32,IdDlaa);
 
     addLabel(tabPages[1], L"Turning", 24, 18, 180, 24);
     turnMode = addCombo(tabPages[1], 250, 14, 230, 160, IdTurnMode, { L"Smooth", L"Snap" }, 1);
@@ -1237,6 +1246,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (check) {
                 setChecked(control,!isChecked(control));
                 if(control==dominantHand)updateLeftHandLayout();
+                if(control==eyeVrs)setStatus(isChecked(eyeVrs)?L"Eye-tracked VRS on: full detail where you look, coarser shading in the periphery. HUD and menus stay full rate. Applies on next start.":L"Eye-tracked VRS off: everything shades at full rate. Applies on next start.");
+                if(control==dlaa)setStatus(isChecked(dlaa)?L"DLAA on: turn DLSS on in the game's graphics menu; it then renders at full resolution and only anti-aliases. Applies on next start.":L"DLAA off: DLSS uses the game's DLSS quality setting. Applies on next start.");
+                if(control==desktopMirror&&isChecked(desktopMirror))setStatus(L"Desktop mirror shows one eye in the game window at up to 60 FPS. Applies on next game start.");
                 if(control==framegen2x){if(isChecked(framegen2x))setChecked(fsr,false);updateRenderingAvailability(usesSteamVrRuntime());setStatus(isChecked(framegen2x)?L"DLSS-G 2X: DLSS on or off. Experimental; applies on next start.":L"DLSS-G 2X disabled; applies on next start.");}
                 InvalidateRect(control, nullptr, TRUE);
                 autoSaveSettings();

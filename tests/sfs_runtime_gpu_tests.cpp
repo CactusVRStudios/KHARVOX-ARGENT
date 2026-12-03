@@ -50,7 +50,7 @@ int main(int argc,char** argv){try{
  check(argc==2,"Need compute fixture");std::ifstream policyFile(argv[1],std::ios::binary|std::ios::ate);check(bool(policyFile),"Cannot read policy fixture");std::vector<uint32_t> policyWords(size_t(policyFile.tellg())/4);policyFile.seekg(0);policyFile.read(reinterpret_cast<char*>(policyWords.data()),policyWords.size()*4);configuration.stereoComputeShaders.insert(kharvox::sfs::profileHash(policyWords.data(),uint32_t(policyWords.size()*4)));
  std::string broadcastPath=argv[1];broadcastPath.replace(broadcastPath.find("indirect.comp.spv"),17,"indirect-shared.comp.spv");std::ifstream broadcastFile(broadcastPath,std::ios::binary|std::ios::ate);check(bool(broadcastFile),"Cannot read broadcast fixture");std::vector<uint32_t> broadcastWords(size_t(broadcastFile.tellg())/4);broadcastFile.seekg(0);broadcastFile.read(reinterpret_cast<char*>(broadcastWords.data()),broadcastWords.size()*4);configuration.broadcastComputeShaders.insert(kharvox::sfs::profileHash(broadcastWords.data(),uint32_t(broadcastWords.size()*4)));
 #endif
- check(argent::sfs::initialize(device,physical,vkGetDeviceProcAddr,runtimeMemory,configuration),"SFS init failed");
+ check(argent::sfs::initialize(device,physical,vkGetDeviceProcAddr,runtimeMemory,configuration,props.limits.minUniformBufferOffsetAlignment),"SFS init failed");
  auto resolve=[&](const char* name){return argent::sfs::wrapProc(device,name,vkGetDeviceProcAddr(device,name));};
 #else
  auto resolve=[&](const char* name){return vkGetDeviceProcAddr(device,name);};
@@ -214,7 +214,7 @@ int main(int argc,char** argv){try{
  // Reuse the same live Vulkan dispatch key after removing the SFS State.
  // Cached device/command lookups must observe generation invalidation.
  check(!argent::sfs::sourceRingActive(device),"Destroyed SFS state still cached");
- check(argent::sfs::initialize(device,physical,vkGetDeviceProcAddr,runtimeMemory,configuration),"SFS reinitialize failed");
+ check(argent::sfs::initialize(device,physical,vkGetDeviceProcAddr,runtimeMemory,configuration,props.limits.minUniformBufferOffsetAlignment),"SFS reinitialize failed");
  check(argent::sfs::configureSourceRing(device,vkGetDeviceProcAddr,memory,queue,nullptr,nullptr),"Recreated SFS state lookup failed");
  VkCommandPool replayPool{};VkCommandPoolCreateInfo replayPoolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};replayPoolInfo.queueFamilyIndex=family;ok(vkCreateCommandPool(device,&replayPoolInfo,nullptr,&replayPool));
  VkCommandBuffer replayCommand{};VkCommandBufferAllocateInfo replayAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};replayAlloc.commandPool=replayPool;replayAlloc.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;replayAlloc.commandBufferCount=1;ok(vkAllocateCommandBuffers(device,&replayAlloc,&replayCommand));

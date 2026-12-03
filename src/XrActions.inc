@@ -2,11 +2,12 @@
 // Included inside QuadRuntime's anonymous namespace after XR()/check().
 struct ControllerActions {
  XrActionSet set{};
- XrAction aim{},grip{},stick{},trigger{},squeeze{},lower{},upper{},click{},menu{},indexMenu{},haptic{};
+ XrAction aim{},grip{},stick{},trigger{},squeeze{},lower{},upper{},click{},menu{},indexMenu{},haptic{},flameBelch{};
  std::array<kharvox::XInputHapticOutputState,2> hapticState{};kharvox::XInputRumbleFrameAccumulator rumbleFrame;
  kharvox::WeaponRumbleContext weaponRumbleContext;
  std::array<XrPath,2> hands{};
  std::array<XrSpace,2> aimSpace{},gripSpace{};
+ XrAction eyeGaze{};XrSpace gazeSpace{};uint64_t gazeLogged{};
  std::array<bool,2> heldGrip{};
  std::array<kharvox::GripControllerProfile,2> gripProfiles{};
  uint64_t syncCount{};
@@ -90,6 +91,7 @@ struct ControllerActions {
   KharvoxPsvr2SubmitTrigger(kharvox::psvr2::offCommand(configuration.leftHanded,kharvox::psvr2::TriggerOffReason::SessionEnd));
   KharvoxPsvr2IpcRequestStop();KharvoxBhapticsIpcRequestStop();
   input::clear();ready=false;heldGrip={};handFilters={};indexMenuHeld=false;syncCount=0;gripProfiles={};
+  if(gazeSpace){XR(xrDestroySpace)(gazeSpace);gazeSpace=XR_NULL_HANDLE;}eyeGaze=XR_NULL_HANDLE;
   for(auto& h:aimSpace)if(h){XR(xrDestroySpace)(h);h=XR_NULL_HANDLE;}
   for(auto& h:gripSpace)if(h){XR(xrDestroySpace)(h);h=XR_NULL_HANDLE;}
   if(set){XR(xrDestroyActionSet)(set);set=XR_NULL_HANDLE;}
@@ -110,13 +112,18 @@ struct ControllerActions {
    action("upper_button",XR_ACTION_TYPE_BOOLEAN_INPUT,upper);action("stick_click",XR_ACTION_TYPE_BOOLEAN_INPUT,click);
    action("menu",XR_ACTION_TYPE_BOOLEAN_INPUT,menu);action("haptic",XR_ACTION_TYPE_VIBRATION_OUTPUT,haptic);
    action("index_pause_force",XR_ACTION_TYPE_FLOAT_INPUT,indexMenu);
+   // Separate from stick_click so Flame Belch can be rebound on its own in
+   // the runtime's binding UI without also moving Use/Melee off the same
+   // physical control. Defaults alongside stick_click on both hands; only
+   // the weapon hand's state is read (see GameplayMapping's h.flameBelch[1]).
+   action("flame_belch",XR_ACTION_TYPE_BOOLEAN_INPUT,flameBelch);
    auto suggest=[&](const char* profile,bool index){
     std::vector<XrActionSuggestedBinding> bindings;
     for(int h=0;h<2;++h){
      const std::string hand=h?"/user/hand/right/input/":"/user/hand/left/input/";
      auto bind=[&](XrAction a,const char* control){bindings.push_back({a,path((hand+control).c_str())});};
      bindings.push_back({haptic,path((std::string(h?"/user/hand/right/output/haptic":"/user/hand/left/output/haptic")).c_str())});
-     bind(aim,"aim/pose");bind(grip,"grip/pose");bind(stick,"thumbstick");bind(click,"thumbstick/click");
+     bind(aim,"aim/pose");bind(grip,"grip/pose");bind(stick,"thumbstick");bind(click,"thumbstick/click");bind(flameBelch,"thumbstick/click");
      bind(trigger,"trigger/value");bind(squeeze,kharvox::gripInputComponent(index?kharvox::GripControllerProfile::ValveIndex:kharvox::GripControllerProfile::Default));
      bind(lower,input::faceButtonComponent(index,h,false));bind(upper,input::faceButtonComponent(index,h,true));
      if(h==0)bind(index?indexMenu:menu,input::pauseComponent(index));
@@ -135,6 +142,19 @@ struct ControllerActions {
    XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};sb.interactionProfile=path("/interaction_profiles/khr/simple_controller");sb.countSuggestedBindings=uint32_t(simple.size());sb.suggestedBindings=simple.data();XR(xrSuggestInteractionProfileBindings)(instance,&sb);
    for(int h=0;h<2;++h){XrActionSpaceCreateInfo info{XR_TYPE_ACTION_SPACE_CREATE_INFO};info.subactionPath=hands[h];info.poseInActionSpace.orientation.w=1;
     info.action=aim;check(XR(xrCreateActionSpace)(session,&info,&aimSpace[h]),"aim space");info.action=grip;check(XR(xrCreateActionSpace)(session,&info,&gripSpace[h]),"grip space");}
+   // Eye gaze for gaze-following VRS (GazeShared.h). Its own profile; a
+   // failure here only leaves VRS on the head's forward axis.
+   if(eyeGazeEnabled){
+    XrActionCreateInfo gi{XR_TYPE_ACTION_CREATE_INFO};strcpy_s(gi.actionName,"eye_gaze");strcpy_s(gi.localizedActionName,"Eye gaze");gi.actionType=XR_ACTION_TYPE_POSE_INPUT;
+    if(XR_SUCCEEDED(XR(xrCreateAction)(set,&gi,&eyeGaze))){
+     const XrActionSuggestedBinding b{eyeGaze,path("/user/eyes_ext/input/gaze_ext/pose")};
+     XrInteractionProfileSuggestedBinding gb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};gb.interactionProfile=path("/interaction_profiles/ext/eye_gaze_interaction");gb.countSuggestedBindings=1;gb.suggestedBindings=&b;
+     const auto r=XR(xrSuggestInteractionProfileBindings)(instance,&gb);
+     XrActionSpaceCreateInfo gs{XR_TYPE_ACTION_SPACE_CREATE_INFO};gs.action=eyeGaze;gs.poseInActionSpace.orientation.w=1;
+     if(XR_FAILED(r)||XR_FAILED(XR(xrCreateActionSpace)(session,&gs,&gazeSpace)))gazeSpace=XR_NULL_HANDLE;
+     log("XR_EYE_GAZE binding="+std::to_string(r)+" space="+std::to_string(gazeSpace!=XR_NULL_HANDLE));
+    }else eyeGaze=XR_NULL_HANDLE;
+   }
    XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};attach.countActionSets=1;attach.actionSets=&set;
    check(XR(xrAttachSessionActionSets)(session,&attach),"attach controller actions");ready=true;
    KharvoxBhapticsIpcStart();
@@ -142,6 +162,15 @@ struct ControllerActions {
    log(std::string("XR_INPUT_READY XInputGetState=")+(input::install()?"hooked":"unavailable"));
    log(std::string("XR_HAPTICS XInputSetState=")+(input::installHaptics()?"hooked":"unavailable"));
   }catch(const std::exception& e){log(std::string("XR_INPUT_FAILED ")+e.what());destroy();}
+ }
+ // The gaze's forward axis in base at time (after this frame's xrSyncActions).
+ bool gazeDirection(XrSpace base,XrTime time,XrVector3f& direction){
+  if(!ready||!gazeSpace)return false;
+  XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};gi.action=eyeGaze;XrActionStatePose st{XR_TYPE_ACTION_STATE_POSE};
+  if(XR_FAILED(XR(xrGetActionStatePose)(session,&gi,&st))||!st.isActive)return false;
+  XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+  if(XR_FAILED(XR(xrLocateSpace)(gazeSpace,base,time,&loc))||!(loc.locationFlags&XR_SPACE_LOCATION_ORIENTATION_VALID_BIT))return false;
+  direction=gaze::forward(loc.pose.orientation);return true;
  }
  void update(XrTime time,bool focused,bool world){
   if(!ready||!focused){if(ready){updateHaptics(false);updatePsvr2Triggers(false,false,false);}input::clear();heldGrip={};indexMenuHeld=false;syncCount=0;mapping={};motionWheel={};wheelClicks={};support={};shoulder={};physicalKill={};handsJump={};handFilters={};captureDown=false;return;}
@@ -171,7 +200,7 @@ struct ControllerActions {
     controls.trigger[h]=scalar(trigger);
     heldGrip[h]=kharvox::updateGripPressed(scalar(squeeze),heldGrip[h],gripProfiles[h]);
     controls.grip[h]=heldGrip[h];controls.lower[h]=boolean(lower);controls.upper[h]=boolean(upper);
-    controls.click[h]=boolean(click);controls.menu[h]=boolean(menu);
+    controls.click[h]=boolean(click);controls.menu[h]=boolean(menu);controls.flameBelch[h]=boolean(flameBelch);
     if(h==0){indexMenuHeld=input::updateIndexPause(scalar(indexMenu),indexMenuHeld);controls.menu[h]=controls.menu[h]||indexMenuHeld;}
     auto locate=[&](XrAction a,XrSpace actionSpace,XrPosef& pose,bool& valid){
      info.action=a;XrActionStatePose status{XR_TYPE_ACTION_STATE_POSE};check(XR(xrGetActionStatePose)(session,&info,&status),"pose action");

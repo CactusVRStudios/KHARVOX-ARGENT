@@ -14,6 +14,7 @@
 
 namespace argent {
 void log(const std::string& message);
+void logFlush();
 std::filesystem::path runtimePath();
 bool initializeXR();
 bool xrCreateGameInstance(PFN_vkGetInstanceProcAddr next,const VkInstanceCreateInfo*,const VkAllocationCallbacks*,VkInstance*,VkResult&);
@@ -25,6 +26,7 @@ struct Device {
     bool framegenExternalSemaphore{};
     std::shared_ptr<std::recursive_mutex> queueMutex=std::make_shared<std::recursive_mutex>();
     VkQueue graphicsQueue{};
+    VkQueue acquireSignalQueue{}; // private: source-ring acquire signals only
     uint32_t graphicsFamily{},graphicsIndex{};
     VkInstance instance{};
     VkPhysicalDevice physical{};
@@ -52,7 +54,8 @@ bool beginStereoFrame(Device& device,const Source& source,sfs::FramePose& pose,X
 // Returns whether the binary waits were consumed, including on submission error.
 using StereoMirror = std::function<void(VkImage,VkExtent2D,VkImageLayout)>;
 bool presentStereoFrame(Device& device,const sfs::StereoFrame& frame,
-                        uint32_t waitCount,const VkSemaphore* waits,const StereoMirror& mirror = {});
+                        uint32_t waitCount,const VkSemaphore* waits,const StereoMirror& mirror = {},
+                        VkQueue presentQueue = VK_NULL_HANDLE); // queue the source slot retires on
 // Dispatch only after native source retirement; wait outside all queue/SFS/XR
 // locks before acquiring the next frame or destroying XR resources.
 void dispatchStereoOutput();

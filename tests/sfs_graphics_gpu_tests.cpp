@@ -23,6 +23,7 @@
 #ifdef KHARVOX_SFS_RING_RUNTIME
 static PFN_vkGetDeviceProcAddr driverResolver{};
 static VkResult retirementFailure=VK_SUCCESS;
+static int retirementCalls=0;
 static unsigned parameterMaps{};
 // Exercise the real SFS hooks without requiring a ray-tracing-capable test GPU.
 // Only the synthetic ray commands are consumed here; graphics/compute still
@@ -55,6 +56,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL testCreatePass(VkDevice device,const VkRen
  return reinterpret_cast<PFN_vkCreateRenderPass>(driverResolver(device,"vkCreateRenderPass"))(device,info,callbacks,pass);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL testRetirement(VkDevice device){
+ ++retirementCalls;
  if(retirementFailure!=VK_SUCCESS)return retirementFailure;
  return reinterpret_cast<PFN_vkDeviceWaitIdle>(driverResolver(device,"vkDeviceWaitIdle"))(device);
 }
@@ -138,7 +140,7 @@ int main(int argc,char** argv){try{
 #endif
  driverResolver=vkGetDeviceProcAddr;
  testDevice=device;
- check(argent::sfs::initialize(device,physical,testResolver,runtimeMemory,configuration),"SFS init failed");
+ check(argent::sfs::initialize(device,physical,testResolver,runtimeMemory,configuration,props.limits.minUniformBufferOffsetAlignment),"SFS init failed");
  if(performanceTest){VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);argent::sfs::configurePerformanceGpu(device,props.limits.timestampPeriod,uint32_t(families.size()),families.data());}
  auto resolve=[&](const char* name){return argent::sfs::wrapProc(device,name,vkGetDeviceProcAddr(device,name));};
  if(captureTest){
@@ -377,14 +379,17 @@ int main(int argc,char** argv){try{
 #endif
   argent::sfs::prepare(device,pose,uniforms);
   if(frame==0){
+   // Frame parameters live in a persistently mapped ring: beginFrame must not
+   // wait for the whole device (this used to be a per-frame vkDeviceWaitIdle).
+   // Make any such wait fail loudly; beginFrame must neither call nor care.
    const auto mapsBefore=parameterMaps;
-   retirementFailure=VK_ERROR_DEVICE_LOST;
-   check(argent::sfs::beginFrame(device,chain,index)==VK_ERROR_DEVICE_LOST,"Retirement error was swallowed or aborted");
-   check(parameterMaps==mapsBefore,"Failed retirement must not write frame parameters");
-   argent::sfs::StereoFrame rejected;
-   check(!argent::sfs::pair(device,images[index],{4,4},chainInfo.imageFormat,rejected),"Failed retirement published a frame");
+   retirementFailure=VK_ERROR_DEVICE_LOST;retirementCalls=0;
+   check(argent::sfs::beginFrame(device,chain,index)==VK_SUCCESS,"beginFrame must not depend on a device-wide wait");
+   check(retirementCalls==0,"beginFrame called vkDeviceWaitIdle");
+   check(parameterMaps==mapsBefore,"Frame parameters must be written through the persistent mapping, not a per-frame map");
    retirementFailure=VK_SUCCESS;
   }
+  if(frame!=0)
   ok(argent::sfs::beginFrame(device,chain,index));
   if(performanceTest)argent::perf::mode.store(2);
   ok(vkResetCommandBuffer(command,0));ok(vkBeginCommandBuffer(command,&begin));timing.begin(command);
@@ -464,6 +469,7 @@ int main(int argc,char** argv){try{
   }
 #ifndef ARGENT_TEST_OPENXR
   check(occlusionCpu[0]==16,"Precise occlusion must count samples from both eyes");
+
 #endif
   check(occlusionCpu[2]==0&&occlusionCpu[4]==0,"Empty mono or stereo occlusion query is not zero");
   uint32_t narrowEmpty[2]{};std::memcpy(narrowEmpty,bytes+328,8);check(narrowEmpty[0]==0&&narrowEmpty[1]==0,"Query range without availability incorrect");

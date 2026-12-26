@@ -190,7 +190,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(const VkInstanceCreateInfo* ci,c
             argent::log("GPU_ADDRESS_MESSENGER result="+std::to_string(mr));}
         std::lock_guard<std::recursive_mutex> l(stateMutex);instances[key(*out)]=state;
     }
-    if(game)argent::log("vkCreateInstance result="+std::to_string(r));return r;
+    if(game){
+        argent::log("vkCreateInstance result="+std::to_string(r)+" renderPassSnapshot=1");
+        argent::logFlush();
+    }
+    return r;
 }
 VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance i,const VkAllocationCallbacks* a){
     auto s=instanceOf(key(i));{std::lock_guard<std::recursive_mutex> l(stateMutex);instances.erase(key(i));}
@@ -441,7 +445,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice p,const VkDeviceC
         {std::lock_guard<std::recursive_mutex> l(stateMutex);devices[key(*out)]=s;deviceGeneration.fetch_add(1,std::memory_order_release);}
         argent::xrBindGameDevice(*out,gdpa);
     }
-    if(i.game)argent::log("vkCreateDevice result="+std::to_string(r));return r;
+    if(i.game){
+        argent::log("vkCreateDevice result="+std::to_string(r));
+        argent::logFlush();
+    }
+    return r;
 }
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
     auto s=deviceOf(key(d));if(!s)return;
@@ -750,8 +758,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice d,uint32_t n,const VkFen
  const auto result=s->proc<PFN_vkWaitForFences>("vkWaitForFences")(d,n,fences,all,timeout);
  if(traceStart)argent::fencetrace::waited(traceStart,n,fences,all,timeout,result);
  static std::atomic<bool> reported{};if(result==VK_ERROR_DEVICE_LOST&&!reported.exchange(true)){
-  argent::log("GAME_DEVICE_LOST vkWaitForFences");std::vector<VkQueue> queues;{std::lock_guard<std::recursive_mutex> lock(stateMutex);for(const auto& q:s->queues)queues.push_back(q.first);}
+  argent::log("GAME_DEVICE_LOST vkWaitForFences");argent::logFlush();
+  std::vector<VkQueue> queues;{std::lock_guard<std::recursive_mutex> lock(stateMutex);for(const auto& q:s->queues)queues.push_back(q.first);}
   if(s->sfs)for(auto q:queues)argent::sfs::reportGpuCheckpoints(d,q);
+  argent::logFlush();
  }
  // Eternal retries immediately after device loss (observed ~14M calls/s).
  // Preserve the error and the live process/dumps, but yield between retries.

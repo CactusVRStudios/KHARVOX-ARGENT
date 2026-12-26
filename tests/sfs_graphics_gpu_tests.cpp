@@ -237,9 +237,27 @@ int main(int argc,char** argv){try{
     VkClearColorValue color{};VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,2};
     vkCmdClearColorImage(cb,images[0],VK_IMAGE_LAYOUT_GENERAL,&color,1,&range);ok(vkEndCommandBuffer(cb));}
  }catch(...){failed=true;}});
+ // Pipeline compilation releases the SFS lock between the two driver calls.
+ // Keep its own pass alive while another thread grows and retires the pass
+ // table, including on devices where shading-rate images are unavailable.
+ auto compiler=std::async(std::launch::async,[&]{
+  while(!start.load())std::this_thread::yield();
+  for(unsigned n=0;n<32;++n){
+   VkPipeline scratch{};
+   ok(vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&scratch));
+   vkDestroyPipeline(device,scratch,nullptr);
+  }
+ });
  start=true;
- for(unsigned n=0;n<60;++n){VkRenderPass temporary{};ok(vkCreateRenderPass(device,&passInfo,nullptr,&temporary));vkDestroyRenderPass(device,temporary,nullptr);}
- for(auto& worker:workers)worker.join();check(!failed,"Parallel command recording failed");
+ for(unsigned round=0;round<4;++round){
+  std::array<VkRenderPass,64> temporary{};
+  for(auto& handle:temporary)ok(vkCreateRenderPass(device,&passInfo,nullptr,&handle));
+  for(auto handle:temporary)vkDestroyRenderPass(device,handle,nullptr);
+ }
+ for(auto& worker:workers)worker.join();
+ compiler.get();
+ check(!failed,"Parallel command recording failed");
+ std::cout<<"Concurrent pipeline creation and render pass churn passed"<<std::endl;
  for(auto pool:parallelPools)vkDestroyCommandPool(device,pool,nullptr);
 #endif
  VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bufferInfo.size=400;bufferInfo.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;

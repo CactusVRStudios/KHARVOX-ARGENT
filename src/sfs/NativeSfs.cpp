@@ -120,6 +120,15 @@ struct CommandState {
 // readers still using the stale slot: at most a brief, self-correcting visual
 // glitch in the eye projection, never a hang, a crash, or corruption elsewhere.
 inline constexpr uint32_t kFrameParamSlots = 4;
+// Keep the stereo handle and its shading-rate mask in a single value. Pipeline
+// compilation and recording can use this snapshot after releasing State::mutex.
+struct RenderPassSnapshot {
+    VkRenderPass stereo{};
+    uint32_t vrsSubpasses{};
+    bool shadesSubpass(uint32_t index) const {
+        return index<32 && (vrsSubpasses & (1u<<index))!=0;
+    }
+};
 struct State : std::enable_shared_from_this<State> {
     PFN_vkGetDeviceProcAddr resolver{};float timestampPeriod{};std::vector<uint32_t> timestampBits;
     std::unordered_map<VkCommandPool,uint32_t> poolFamilies;
@@ -129,7 +138,6 @@ struct State : std::enable_shared_from_this<State> {
     std::atomic<uint64_t> commandRetirement{1};
     std::atomic<uint64_t> commandCacheMisses{},passCacheMisses{},framebufferCacheMisses{};
     std::atomic<uint64_t> passRetirement{1},framebufferRetirement{1};
-    std::unordered_map<VkRenderPass,uint32_t> vrsSubpasses; // subpasses with depth + colour: the scene passes VRS may coarsen
     std::atomic<uint64_t> pipelineLayoutRetirement{1};
     std::atomic<uint64_t> pipelineRetirement{1},pipelineCacheMisses{};
     std::atomic<bool> loggedNativePipelineBind{};
@@ -170,7 +178,7 @@ struct State : std::enable_shared_from_this<State> {
     std::unordered_map<VkShaderModule,std::vector<uint32_t>> shaders;
     std::unordered_map<std::string,VkShaderModule> compiled;
     std::unordered_map<uint64_t,uint64_t> uiAliases;
-    std::unordered_map<VkRenderPass,VkRenderPass> passes;
+    std::unordered_map<VkRenderPass,RenderPassSnapshot> passes;
     std::unordered_map<VkRenderPass,std::vector<VkImageLayout>> fgPassLayouts;
     std::unordered_map<VkRenderPass,std::vector<VkImageLayout>> fgPassWrites;
     std::unordered_map<VkFramebuffer,std::vector<argent::fg::Layout>> fgFramebufferViews;
@@ -376,10 +384,18 @@ VKAPI_ATTR VkResult VKAPI_CALL createPass(VkDevice d,const VkRenderPassCreateInf
     }input.pAttachments=attachments.data();}
     RenderPassPlan plan(input,true);if(!plan.valid())return VK_ERROR_FEATURE_NOT_PRESENT;
     auto r=FN(vkCreateRenderPass)(d,&input,a,out);if(r!=VK_SUCCESS)return r;VkRenderPass stereo{};r=FN(vkCreateRenderPass)(d,&plan.info(),a,&stereo);
-    if(r!=VK_SUCCESS){FN(vkDestroyRenderPass)(d,*out,a);*out=VK_NULL_HANDLE;return r;}{uint32_t mask=0;for(uint32_t k=0;k<input.subpassCount&&k<32;++k){const auto& sp=input.pSubpasses[k];bool colour=false;for(uint32_t c=0;c<sp.colorAttachmentCount;++c)colour|=sp.pColorAttachments[c].attachment!=VK_ATTACHMENT_UNUSED;
-        if(colour&&sp.pDepthStencilAttachment&&sp.pDepthStencilAttachment->attachment!=VK_ATTACHMENT_UNUSED)mask|=1u<<k;}s->vrsSubpasses[*out]=mask;}s->passes[*out]=stereo;s->fgPassLayouts[*out]=argent::fg::finalLayouts(input);s->fgPassWrites[*out]=argent::fg::finalLayouts(input,true);handDepth::handSceneRenderPassCreated(*out,input);if(s->waterCapture)s->waterCapture->renderPass(*out,input);return VK_SUCCESS;
+    if(r!=VK_SUCCESS){FN(vkDestroyRenderPass)(d,*out,a);*out=VK_NULL_HANDLE;return r;}
+    uint32_t mask=0;
+    for(uint32_t k=0;k<input.subpassCount&&k<32;++k){
+        const auto& sp=input.pSubpasses[k];
+        bool colour=false;
+        for(uint32_t c=0;c<sp.colorAttachmentCount;++c)colour|=sp.pColorAttachments[c].attachment!=VK_ATTACHMENT_UNUSED;
+        if(colour&&sp.pDepthStencilAttachment&&sp.pDepthStencilAttachment->attachment!=VK_ATTACHMENT_UNUSED)mask|=1u<<k;
+    }
+    s->passes[*out]={stereo,mask};
+    s->fgPassLayouts[*out]=argent::fg::finalLayouts(input);s->fgPassWrites[*out]=argent::fg::finalLayouts(input,true);handDepth::handSceneRenderPassCreated(*out,input);if(s->waterCapture)s->waterCapture->renderPass(*out,input);return VK_SUCCESS;
 RESULT_END}
-VKAPI_ATTR void VKAPI_CALL destroyPass(VkDevice d,VkRenderPass pass,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->passRetirement.fetch_add(1,std::memory_order_release);s->fgPassLayouts.erase(pass);s->fgPassWrites.erase(pass);s->vrsSubpasses.erase(pass);handDepth::handSceneRenderPassDestroyed(pass);if(s->waterCapture)s->waterCapture->forgetPass(pass);auto it=s->passes.find(pass);if(it!=s->passes.end()){FN(vkDestroyRenderPass)(d,it->second,a);s->passes.erase(it);}FN(vkDestroyRenderPass)(d,pass,a);}
+VKAPI_ATTR void VKAPI_CALL destroyPass(VkDevice d,VkRenderPass pass,const VkAllocationCallbacks* a){auto s=state(d);std::unique_lock<std::shared_mutex> lock(s->mutex);s->passRetirement.fetch_add(1,std::memory_order_release);s->fgPassLayouts.erase(pass);s->fgPassWrites.erase(pass);handDepth::handSceneRenderPassDestroyed(pass);if(s->waterCapture)s->waterCapture->forgetPass(pass);auto it=s->passes.find(pass);if(it!=s->passes.end()){FN(vkDestroyRenderPass)(d,it->second.stereo,a);s->passes.erase(it);}FN(vkDestroyRenderPass)(d,pass,a);}
 VKAPI_ATTR VkResult VKAPI_CALL createFramebuffer(VkDevice d,const VkFramebufferCreateInfo* i,const VkAllocationCallbacks* a,VkFramebuffer* out){RESULT_BEGIN
     auto info=*i;bool stereo=i->attachmentCount!=0;
     if(i->flags&VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -387,7 +403,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createFramebuffer(VkDevice d,const VkFramebufferC
     uint32_t stereoAttachments{};for(uint32_t j=0;j<i->attachmentCount;++j){auto v=s->viewLayers.find(i->pAttachments[j]);if(v!=s->viewLayers.end()&&v->second>=2)++stereoAttachments;}
     const bool mixed=stereoAttachments&&stereoAttachments<i->attachmentCount;
     auto pass=s->passes.find(i->renderPass);if(pass==s->passes.end())return VK_ERROR_INITIALIZATION_FAILED;
-    if(stereo)info.renderPass=pass->second;auto r=FN(vkCreateFramebuffer)(d,&info,a,out);if(r==VK_SUCCESS){
+    if(stereo)info.renderPass=pass->second.stereo;auto r=FN(vkCreateFramebuffer)(d,&info,a,out);if(r==VK_SUCCESS){
         auto& fgViews=s->fgFramebufferViews[*out];fgViews.resize(i->attachmentCount);for(uint32_t j=0;j<i->attachmentCount;++j){auto v=s->viewInfos.find(i->pAttachments[j]);if(v!=s->viewInfos.end())fgViews[j]={v->second.image,v->second.subresourceRange,VK_IMAGE_LAYOUT_UNDEFINED};}
         handDepth::handSceneFramebufferCreated(*out,*i);if(s->waterCapture)s->waterCapture->framebuffer(*out,*i);s->framebufferStereo[*out]=stereo;s->mixedFramebuffers[*out]=mixed;
         if(mixed&&s->mixedDiagnostics++<24){
@@ -492,18 +508,20 @@ VKAPI_ATTR VkResult VKAPI_CALL graphics(VkDevice d,VkPipelineCache cache,uint32_
         info.pStages=monoStages.data();
         // Derivative batch indices must not escape their original batch.
         if(info.flags&VK_PIPELINE_CREATE_DERIVATIVE_BIT)throw std::runtime_error("SFS derivative pipelines need batch remapping");
-        const auto stereoPass=s->passes.at(info.renderPass);VkPipeline stereo{};
+        const auto pass=s->passes.at(info.renderPass);
+        const bool useVrs=!uiPipeline&&pass.shadesSubpass(info.subpass);
+        VkPipeline stereo{};
         {
          UnlockedDriverScope unlocked(lock);
          MaterialPipelineCapture materialCache(d,s->resolver,captureMaterial);
          if(captureMaterial&&!materialCache.active())note("MATERIAL_PIPELINE_CAPTURE unavailable");
          const auto started=s->profileTiming?CommandCpuTiming::now():0;
-         auto r=FN(vkCreateGraphicsPipelines)(d,materialCache.cache(cache),1,&info,a,&out[j]);if(r!=VK_SUCCESS){note("PIPELINE_CREATE_FAILED kind=graphics variant=mono result="+std::to_string(r)+" shaders="+shaderHashes);return r;}
-         info.pStages=stages.data();info.renderPass=stereoPass;
+         auto r=FN(vkCreateGraphicsPipelines)(d,materialCache.cache(cache),1,&info,a,&out[j]);if(r!=VK_SUCCESS){note("PIPELINE_CREATE_FAILED kind=graphics variant=mono result="+std::to_string(r)+" shaders="+shaderHashes);argent::logFlush();return r;}
+         info.pStages=stages.data();info.renderPass=pass.stereo;
          GazeVrs::PipelineChain vrsChain;
-         {auto mask=s->vrsSubpasses.find(infos[j].renderPass);if(!uiPipeline&&mask!=s->vrsSubpasses.end()&&info.subpass<32&&(mask->second>>info.subpass&1u))GazeVrs::instance().apply(info,vrsChain);}
+         if(useVrs)GazeVrs::instance().apply(info,vrsChain);
          r=FN(vkCreateGraphicsPipelines)(d,materialCache.cache(cache),1,&info,a,&stereo);
-         if(r!=VK_SUCCESS){note("PIPELINE_CREATE_FAILED kind=graphics variant=stereo result="+std::to_string(r)+" shaders="+shaderHashes);FN(vkDestroyPipeline)(d,out[j],a);out[j]=VK_NULL_HANDLE;return r;}
+         if(r!=VK_SUCCESS){note("PIPELINE_CREATE_FAILED kind=graphics variant=stereo result="+std::to_string(r)+" vrs="+std::to_string(info.pViewportState==&vrsChain.viewport)+" shaders="+shaderHashes);argent::logFlush();FN(vkDestroyPipeline)(d,out[j],a);out[j]=VK_NULL_HANDLE;return r;}
          if(materialCache.active())try{
           const auto data=materialCache.data();wchar_t path[32768]{};const auto length=GetEnvironmentVariableW(L"ARGENT_LOG",path,32768);
           if(!length||length>=32768)throw std::runtime_error("ARGENT_LOG unavailable");
@@ -866,26 +884,25 @@ VKAPI_ATTR void VKAPI_CALL beginPass(VkCommandBuffer cb,const VkRenderPassBeginI
     if(!argent::cleanRelease&&local.gpu.recorded&&local.gpuPassCount<local.gpuPasses.size()){auto& p=local.gpuPasses[local.gpuPassCount];p={};p.pass=reinterpret_cast<uint64_t>(i->renderPass);p.width=i->renderArea.extent.width;p.height=i->renderArea.extent.height;p.begin=local.gpuPoints++;local.gpu.point(cb,p.begin);local.gpuActivePass=int(local.gpuPassCount++);}
     struct FramebufferSnapshot {bool stereo{},mixed{};};
     thread_local DescriptorCountCache<VkFramebuffer,FramebufferSnapshot> framebuffers;
-    thread_local DescriptorCountCache<VkRenderPass,VkRenderPass> passes;
+    thread_local DescriptorCountCache<VkRenderPass,RenderPassSnapshot> passes;
     const auto framebuffer=framebuffers.get(s->cacheId,s->framebufferRetirement.load(std::memory_order_acquire),i->framebuffer,[&]{
         if(s->profileTiming)s->framebufferCacheMisses.fetch_add(1,std::memory_order_relaxed);
         std::shared_lock<std::shared_mutex> lock(s->mutex);return FramebufferSnapshot{s->framebufferStereo.at(i->framebuffer),s->mixedFramebuffers.at(i->framebuffer)};
     });
     auto info=*i;
-    if(framebuffer.stereo)info.renderPass=passes.get(s->cacheId,s->passRetirement.load(std::memory_order_acquire),i->renderPass,[&]{
-        if(s->profileTiming)s->passCacheMisses.fetch_add(1,std::memory_order_relaxed);
-        std::shared_lock<std::shared_mutex> lock(s->mutex);return s->passes.at(i->renderPass);
-    });
+    RenderPassSnapshot passSnapshot{};
+    if(framebuffer.stereo){
+        passSnapshot=passes.get(s->cacheId,s->passRetirement.load(std::memory_order_acquire),i->renderPass,[&]{
+            if(s->profileTiming)s->passCacheMisses.fetch_add(1,std::memory_order_relaxed);
+            std::shared_lock<std::shared_mutex> lock(s->mutex);return s->passes.at(i->renderPass);
+        });
+        info.renderPass=passSnapshot.stereo;
+    }
     local.fgPassFinals.clear();local.fgPassWrites.clear();if(argent::fg::onBarriers.load()){std::shared_lock<std::shared_mutex> lock(s->mutex);auto pass=s->fgPassLayouts.find(i->renderPass);auto fb=s->fgFramebufferViews.find(i->framebuffer);if(pass!=s->fgPassLayouts.end()&&fb!=s->fgFramebufferViews.end()){local.fgPassFinals=argent::fg::finalTransitions(pass->second,fb->second,framebuffer.stereo);local.fgPassWrites=argent::fg::finalTransitions(s->fgPassWrites.at(i->renderPass),fb->second,framebuffer.stereo);}}
     handDepth::handSceneBeginRenderPass(cb,i);handDepth::handSceneBindPipeline(cb,VK_PIPELINE_BIND_POINT_GRAPHICS,local.graphics);
     local.stereo=framebuffer.stereo;if(!argent::cleanRelease&&framebuffer.mixed)s->mixedPasses.fetch_add(1,std::memory_order_relaxed);
     if(s->waterCapture){auto shot=s->waterCapture->graphicsBegin(cb,*i,local.waterEligible&&local.captureGraphicsQueue,local.stereo);if(shot){std::shared_lock<std::shared_mutex> guard(s->mutex);const auto* bytes=reinterpret_cast<const unsigned char*>(&s->renderUniforms);shot->projection.assign(bytes,bytes+sizeof(s->renderUniforms));shot->frameSerial=s->renderPose.serial;}}
-    if(framebuffer.stereo&&GazeVrs::instance().ready()){
-        thread_local DescriptorCountCache<VkRenderPass,bool> vrsPasses;
-        const bool scene=vrsPasses.get(s->cacheId,s->passRetirement.load(std::memory_order_acquire),i->renderPass,[&]{
-            std::shared_lock<std::shared_mutex> lock(s->mutex);auto m=s->vrsSubpasses.find(i->renderPass);return m!=s->vrsSubpasses.end()&&m->second!=0;});
-        if(scene)GazeVrs::instance().bind(cb,i->renderArea);
-    }
+    if(passSnapshot.vrsSubpasses)GazeVrs::instance().bind(cb,i->renderArea);
     FN(vkCmdBeginRenderPass)(cb,&info,contents);replayBindings(s,cb,local);
 COMMAND_END}
 VKAPI_ATTR void VKAPI_CALL endPass(VkCommandBuffer cb){LOCAL_COMMAND_BEGIN const auto& vp=local.bindings.viewports;if(!vp.empty()&&vp[0].valid)handDepth::handSceneViewport(cb,vp[0].value);local.fgPassTargets.clear();handDepth::handSceneEndRenderPass(cb,argent::fg::onTargets.load()?&local.fgPassTargets:nullptr);FN(vkCmdEndRenderPass)(cb);if(local.probePool>=0){local.probeInPass=false;probeMark(s,local,cb,PK_PassEnd,0,0,0,0,0,false,false);}if(!local.fgPassTargets.empty())argent::fg::observeTargets(cb,uint32_t(local.fgPassTargets.size()),local.fgPassTargets.data());if(!local.fgPassWrites.empty()){argent::fg::observeWrites(cb,uint32_t(local.fgPassWrites.size()),local.fgPassWrites.data());local.fgPassWrites.clear();}if(!local.fgPassFinals.empty()){argent::fg::observeBarriers(cb,uint32_t(local.fgPassFinals.size()),local.fgPassFinals.data());local.fgPassFinals.clear();}if(s->waterCapture)s->waterCapture->graphicsEnd(cb);local.stereo=false;if(!argent::cleanRelease&&local.gpuActivePass>=0){auto& p=local.gpuPasses[size_t(local.gpuActivePass)];p.end=local.gpuPoints++;local.gpu.point(cb,p.end);local.gpuActivePass=-1;}if(!argent::cleanRelease&&local.census)local.census->pass(0,0,0);COMMAND_END}

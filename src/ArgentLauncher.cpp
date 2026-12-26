@@ -934,7 +934,7 @@ void runLauncher(bool launch) {
     };
     if(!bhPipe.empty())startBridge(L"KharvoxBhapticsBridge.exe",{{L"KHARVOX_BHAPTICS_PIPE_NAME",bhPipe},{L"KHARVOX_BHAPTICS_SESSION_TOKEN",bhToken}});
     if(!psPipe.empty())startBridge(L"KharvoxPsvr2Bridge.exe",{{L"KHARVOX_USE_PSVR2_TOOLKIT",L"1"},{L"KHARVOX_PSVR2_PIPE_NAME",psPipe},{L"KHARVOX_PSVR2_SESSION_TOKEN",psToken}});
-    if(log)log<<L"Eternal launched: PID "<<pi.dwProcessId<<L"\n"<<args<<L"\n";
+    if(log)log<<L"Eternal launched: PID "<<pi.dwProcessId<<L"\n"<<args<<L"\nRuntime log: "<<env.at(L"ARGENT_LOG")<<L"\n"<<std::flush;
     setStatus(L"DOOM Eternal launched; watching startup...");
     const DWORD early = WaitForSingleObject(pi.hProcess, 30000);
     if (early == WAIT_OBJECT_0) {
